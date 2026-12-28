@@ -9,7 +9,7 @@ Flow: customer message, agent reads facts with tools, agent proposes one action,
 
 ## Agent boundary
 
-The agent has read and propose tools only: `get_order`, `get_customer_context`, `propose_refund`, `propose_cancellation`, `propose_replacement`, and `escalate`. There is no execute tool. The model cannot move money, cancel an order, or send a replacement. A capability the agent does not have is the strongest boundary.
+The agent has read, propose, escalate and `respond` tools only: `get_order`, `get_customer_context`, `propose_refund`, `propose_cancellation`, `propose_replacement`, `escalate`, and `respond` for pure greeting or thanks. There is no execute tool. The model cannot move money, cancel an order, or send a replacement. Code rejects `respond` if the message shows support intent, so smalltalk handling cannot bypass a real case.
 
 After a proposal, deterministic code in `lib/policy.ts` decides. Auto-execution needs every condition to pass:
 

@@ -68,6 +68,7 @@ function approveLabelText(a: any, order: any): string {
 }
 function badge(actionStatus: string | null, requestStatus?: string) {
   if (requestStatus === "failed") return <span className="badge b-failed">Failed</span>;
+  if (!actionStatus && requestStatus === "completed") return <span className="badge b-approved">Completed: no action needed</span>;
   const map: Record<string, [string, string]> = {
     auto_executed: ["Auto-executed", "b-auto"], auto_pending: ["Auto-executing", "b-pending"],
     pending_approval: ["Escalated: pending approval", "b-pending"],
@@ -78,6 +79,7 @@ function badge(actionStatus: string | null, requestStatus?: string) {
 }
 const PASS_REASON = /(meets the|All auto-execution conditions passed)/;
 function queueReason(q: any): string {
+  if (!q.action_status && q.status === "completed") return "Agent replied directly. No action needed.";
   const reasons: string[] = Array.isArray(q.policy_reasons) ? q.policy_reasons : [];
   if (q.action_status === "auto_executed") return "All auto-execution conditions passed.";
   const failing = reasons.filter((r) => !PASS_REASON.test(r));
@@ -590,11 +592,11 @@ export default function Home() {
               )}
               <div className="decision-summary" aria-label="Decision summary">
                 <strong>Decision summary:</strong>{" "}
-                {a ? `${a.type} ${a.order_id ? `on order ${a.order_id}` : ""}, ${actionAmountText(a, order)}, ` : "no action proposed, "}
+                {a ? `${a.type} ${a.order_id ? `on order ${a.order_id}` : ""}, ${actionAmountText(a, order)}, ` : req.status === "completed" ? "no action needed, agent replied directly, " : "no action proposed, "}
                 customer {req.customer_name}, trust {req.trust_score} of 100 at request time
                 {order && !order.redacted ? `, order status now: ${order.status}, paid ${money(order.paid_cents)}` : ""}
                 {order?.redacted ? ", order belongs to a different customer (details hidden)" : ""}.
-                {" "}Why: {a ? queueReason({ ...a, action_status: a.status, policy_reasons: a.policy_reasons, action_reason: a.reason }) : "agent made no proposal."}
+                {" "}Why: {a ? queueReason({ ...a, action_status: a.status, policy_reasons: a.policy_reasons, action_reason: a.reason }) : req.status === "completed" ? "agent chose a direct reply and code found no support intent, so no order action was taken." : "agent made no proposal."}
               </div>
               <div className="grid detail-grid" style={{ marginTop: 8 }}>
                 <div className="detail-main">
@@ -608,11 +610,11 @@ export default function Home() {
                     <dt>Reviewer</dt><dd>{a.reviewer ? `${a.reviewer}${a.reviewed_at ? ` at ${new Date(a.reviewed_at).toLocaleString()}` : ""}` : a.status === "auto_executed" ? "No human review required (auto-executed)" : "Not reviewed yet"}</dd>
                     {a.review_note && <><dt>Review note</dt><dd>{a.review_note}</dd></>}
                     {a.execution_result && <><dt>Execution</dt><dd>{a.execution_result.executed || "executed"}{a.execution_result.amount_cents != null ? `, ${money(a.execution_result.amount_cents)}` : ""}{a.execution_result.refund_id ? `, refund #${a.execution_result.refund_id}` : ""}</dd></>}
-                  </dl> : <p className="meta">No action proposed.</p>}
+                  </dl> : <p className="meta">{req.status === "completed" ? "No action needed. See the agent summary for the reply." : "No action proposed."}</p>}
                   <h3>Policy reasons (code, not LLM)</h3>
-                  <ul className="tight">{(a?.policy_reasons || []).map((r: string, i: number) => (
+                  {a ? <ul className="tight">{(a.policy_reasons || []).map((r: string, i: number) => (
                     <li key={i}>{PASS_REASON.test(r) ? "Pass: " : "Block: "}{r}</li>
-                  ))}</ul>
+                  ))}</ul> : <p className="meta">No policy decision was needed.</p>}
                   {a?.status === "pending_approval" && (
                     <div>
                       <label htmlFor="reviewer">Reviewer name (this tab)</label>
