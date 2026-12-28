@@ -58,13 +58,13 @@ describe("provider resolution", () => {
       expect(providers[0]).toMatchObject({ label: "primary", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free" });
       expect(providers[0].models).toHaveLength(4);
       expect(providers[1]).toMatchObject({ label: "fallback", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", apiKey: "k2" });
-      // Fallback rotation is capped at 2 models even when inheriting.
-      expect(providers[1].models).toEqual(["openrouter/free", "nvidia/nemotron-3-ultra-550b-a55b:free"]);
-      // Comma lists are trimmed, deduped and capped (4 primary / 2 fallback).
+      // Fallback rotation is capped at 4 models even when inheriting.
+      expect(providers[1].models).toHaveLength(4);
+      // Comma lists are trimmed, deduped and capped (4 primary / 4 fallback).
       const capped = resolveProviders({ apiKey: "k1", model: " a, b ,a,c,d,e ",
-        fallback: { apiKey: "k2", model: "x,y,z" } });
+        fallback: { apiKey: "k2", model: "x,y,z,w,v" } });
       expect(capped[0].models).toEqual(["a", "b", "c", "d"]);
-      expect(capped[1].models).toEqual(["x", "y"]);
+      expect(capped[1].models).toEqual(["x", "y", "z", "w"]);
       // Exact duplicate fallback is dropped; fallback null disables env fallback.
       expect(resolveProviders({ apiKey: "k1", fallback: { apiKey: "k1" } })).toHaveLength(1);
       process.env.LLM_FALLBACK_API_KEY = "env-fallback";

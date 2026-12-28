@@ -17,13 +17,13 @@ import { proposeAction } from "./policy";
 // only after a provider response is received, so a retry can never
 // re-run a tool or duplicate a proposal; the one-action-per-request
 // unique constraint is the second barrier. Attempts are capped at 4
-// primary models plus 2 fallback models per step.
+// primary models plus 4 fallback models per step.
 export const LLM_DEFAULTS = {
   baseUrl: "https://openrouter.ai/api/v1",
   model: "openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free",
 };
 export const MAX_PRIMARY_MODELS = 4;
-export const MAX_FALLBACK_MODELS = 2;
+export const MAX_FALLBACK_MODELS = 4;
 // Total wall-clock budget for one agent run across all steps and model
 // attempts. Each attempt gets min(15s, remaining budget), and no new
 // attempt starts once the budget is exhausted; the run then fails into
