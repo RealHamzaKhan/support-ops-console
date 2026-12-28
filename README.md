@@ -38,7 +38,7 @@ The agent needs an OpenAI-compatible LLM key. Defaults target OpenRouter free mo
 | `LLM_MODEL` | `openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free` | Comma-separated primary model rotation, max 4 tried per step |
 | `LLM_FALLBACK_BASE_URL` | primary base URL | Fallback provider base URL, live demo uses NVIDIA (`https://integrate.api.nvidia.com/v1`) |
 | `LLM_FALLBACK_API_KEY` | unset | Fallback provider API key, live demo uses an NVIDIA key; setting only this reuses primary base URL and model with a second key. If only this key is set, `LLM_API_KEY` is not required |
-| `LLM_FALLBACK_MODEL` | primary model list | Comma-separated fallback model rotation, max 2 tried per step |
+| `LLM_FALLBACK_MODEL` | primary model list | Comma-separated fallback model rotation, max 4 tried per step |
 | `ALLOW_DEMO_RESET` | unset (reset disabled in production) | Set to `true` to enable the public demo reset in production. It is enabled on the live demo; anyone can clear all demo evidence with it |
 
 ## Demo data and reset
@@ -117,7 +117,7 @@ Live: https://support-ops-console-pied.vercel.app (repository https://github.com
 4. Deploy. Schema and seed data are created automatically on first request, under an advisory lock so concurrent cold starts cannot race.
 5. Open the live URL, run the preset cases, run both concurrency checks above against the live URL, and only then share it. Do not reset after creating review evidence.
 
-Live state, verified 2026-12-28: concurrency was re-verified against live Neon PostgreSQL (concurrent duplicate refund produced exactly one refund; double approve returned one success and one 409). Demo reset is enabled live (`ALLOW_DEMO_RESET=true`) and anyone can clear the demo evidence. NVIDIA fallback is configured live (`LLM_FALLBACK_BASE_URL=https://integrate.api.nvidia.com/v1`); OpenRouter free quota is 50 provider requests per day and was observed exhausted (HTTP 429 on all primary models) during the 2026-12-28 audit, after which rotation must reach NVIDIA. The first configured NVIDIA model `meta/llama-3.3-70b-instruct` is retired and returns HTTP 410, so 410 now rotates to the next model (`openai/gpt-oss-20b`); set `LLM_FALLBACK_MODEL=openai/gpt-oss-20b,nvidia/nemotron-3-ultra-550b-a55b` to avoid the dead first attempt.
+Live state, verified 2026-12-28: concurrency was re-verified against live Neon PostgreSQL (concurrent duplicate refund produced exactly one refund; double approve returned one success and one 409). Demo reset is enabled live (`ALLOW_DEMO_RESET=true`) and anyone can clear the demo evidence. NVIDIA fallback is configured live (`LLM_FALLBACK_BASE_URL=https://integrate.api.nvidia.com/v1`); OpenRouter free quota is 50 provider requests per day and was observed exhausted (HTTP 429 on all primary models) during the 2026-12-28 audit, after which rotation must reach NVIDIA. The first configured NVIDIA model `meta/llama-3.3-70b-instruct` is retired and returns HTTP 410, so 410 now rotates to the next model (`openai/gpt-oss-20b`); live `LLM_FALLBACK_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3-super-120b-a12b,moonshotai/kimi-k3,z-ai/glm-5.3`, verified live 2026-12-28 serving tool-calling cases via fallback after OpenRouter HTTP 429, successful case latency 6.6 to 24.7 seconds in the parallel rerun.
 
 ## Honest limits
 
