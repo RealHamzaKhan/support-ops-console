@@ -97,9 +97,10 @@ describe("provider fallback", () => {
     expect(detail.tool_calls.map((t: any) => t.provider)).toEqual(["fallback", "fallback"]);
     expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["fallback-model", "fallback-model"]);
     // Every step tried primary first, then fell back exactly once.
-    expect(calls).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
+    // Proposal is terminal, so there is no third summary step.
+    expect(calls).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
     const fallbackEvents = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
-    expect(fallbackEvents).toHaveLength(3);
+    expect(fallbackEvents).toHaveLength(2);
     expect(fallbackEvents[0].detail.reason).toBe("http_429");
   });
 
@@ -166,19 +167,20 @@ describe("provider fallback", () => {
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
       { ...OPTS, fetchFn: fetchFn as any });
-    // First proposal auto-executed. Fallback model proposed again on the
-    // retried step; the one-action constraint refused the duplicate.
+    // First proposal auto-executed and is terminal: the timed-out retry
+    // step never happens, so no duplicate proposal is even attempted.
+    // The one-action constraint remains the second barrier (same-step
+    // double proposal test in expanded.test.ts).
     expect(detail.action.type).toBe("refund");
     expect(detail.action.status).toBe("auto_executed");
-    expect(detail.tool_calls).toHaveLength(2);
-    expect(detail.tool_calls[1].provider).toBe("fallback");
-    expect(detail.tool_calls[1].result.error).toBe("action_already_proposed");
+    expect(detail.tool_calls).toHaveLength(1);
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.runs[0].final_text).toContain("auto-executed");
     expect(await refundCount(1041)).toBe(1);
     const actions = (await db.query("SELECT count(*)::int AS n FROM actions WHERE request_id=$1", [detail.request.id])).rows[0].n;
     expect(actions).toBe(1);
-    expect(detail.runs[0].provider).toBe("primary+fallback");
-    expect(detail.audit_events.some((e: any) =>
-      e.event_type === "llm_provider_fallback" && e.detail.reason === "timeout")).toBe(true);
+    expect(detail.runs[0].provider).toBe("primary");
+    expect(detail.audit_events.some((e: any) => e.event_type === "llm_provider_fallback")).toBe(false);
   });
 });
 
@@ -224,12 +226,14 @@ describe("model rotation", () => {
     expect(detail.runs[0].model).toBe("model-b");
     expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["model-b", "model-b"]);
     // Each step starts rotation from model-a again, then model-b serves.
+    // Proposal is terminal: no third LLM call just to phrase a summary.
     expect(attempts).toEqual([
       "primary:model-a", "primary:model-b",
-      "primary:model-a", "primary:model-b",
       "primary:model-a", "primary:model-b"]);
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.runs[0].final_text).toContain("has NOT executed");
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
-    expect(events).toHaveLength(3);
+    expect(events).toHaveLength(2);
     expect(events[0].detail).toMatchObject({ from: "primary", from_model: "model-a", to: "primary", to_model: "model-b", reason: "http_404" });
   });
 
@@ -292,7 +296,7 @@ describe("model rotation", () => {
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].provider).toBe("fallback");
     // model-b/model-c never attempted with the bad primary key.
-    expect(attempts).toEqual(["primary:model-a", "fallback:fb-a", "primary:model-a", "fallback:fb-a"]);
+    expect(attempts).toEqual(["primary:model-a", "fallback:fb-a"]);
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
     expect(events[0].detail).toMatchObject({ from_model: "model-a", to: "fallback", to_model: "fb-a", reason: "http_401" });
   });
@@ -331,5 +335,32 @@ describe("model rotation", () => {
     expect(attempts).toEqual(["primary:only-model"]);
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].error).toContain("primary only-model: HTTP 404");
+  });
+});
+
+describe("proposal is terminal", () => {
+  it("provider failure after a partial-refund proposal cannot fail the run", async () => {
+    const calls: string[] = [];
+    // Third call would fail on every provider; it must never happen.
+    const fetchFn = routedStub([
+      toolMsg("p1", "get_order", { order_id: 1043 }),
+      toolMsg("p2", "propose_refund", { order_id: 1043, amount_cents: 1000, reason: "partial refund for damaged item" }),
+      { __status: 500 },
+    ], [{ __status: 503 }], calls);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1043 arrived damaged. Refund $10 of it please." },
+      { ...OPTS, fetchFn: fetchFn as any });
+    expect(calls).toEqual([PRIMARY, PRIMARY]);
+    expect(detail.action.type).toBe("refund");
+    expect(detail.action.amount_cents).toBe(1000);
+    expect(detail.action.status).toBe("pending_approval");
+    expect(detail.request.status).toBe("escalated");
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.runs[0].error).toBeNull();
+    expect(detail.runs[0].final_text).toContain("refund for order 1043, 1000 cents");
+    expect(detail.runs[0].final_text).toContain("has NOT executed");
+    expect(detail.audit_events.some((e: any) => e.event_type === "agent_run_failed")).toBe(false);
+    expect(detail.audit_events.some((e: any) => e.event_type === "agent_run_completed")).toBe(true);
+    expect(await refundCount(1043)).toBe(0);
   });
 });

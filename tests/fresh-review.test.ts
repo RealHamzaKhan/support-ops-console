@@ -349,7 +349,7 @@ describe("agent deadline, token cap, tool cap and final text", () => {
 
   it("final text echoing the system prompt is withheld", async () => {
     const fetchFn = stub([
-      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "escalate", arguments: JSON.stringify({ reason: "unclear", summary: "Needs human.", order_id: 1041 }) } }] },
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "get_order", arguments: JSON.stringify({ order_id: 1041 }) } }] },
       { role: "assistant", content: "You are a support agent for an e-commerce store. Rules: propose at most one action per request." },
     ]);
     const detail: any = await createRequestAndRunAgent(db,
@@ -477,5 +477,56 @@ describe("approve note", () => {
     expect(audit).toHaveLength(1);
     expect(audit[0].detail.note).toBe("Verified photos, approving.");
     expect(audit[0].detail.reviewer).toBe("Rev Note");
+  });
+});
+
+describe("approve route guardrail refusals are 422 and stay rejectable", () => {
+  const postAction = (kind: string, id: number, body: any) =>
+    new Request(`http://localhost/api/actions/x/${kind}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  it("over-amount pending refund proposal: approve 422, no refund, audit, then reject closes", async () => {
+    const id = await makeRequest(1, "Order 1043 arrived damaged. Refund $500 please.");
+    const action = await insertAction(id, "refund", 1043, 50000, "pending_approval", "escalate");
+    const res = await approvePOST(postAction("approve", action.id, { reviewer: "Rev" }),
+      { params: Promise.resolve({ id: String(action.id) }) });
+    expect(res.status).toBe(422);
+    const body: any = await res.json();
+    expect(body.error.code).toBe("amount_exceeds_paid");
+    expect(await refundCount(1043)).toBe(0);
+    const after = (await db.query("SELECT status FROM actions WHERE id=$1", [action.id])).rows[0];
+    expect(after.status).toBe("pending_approval");
+    const audit = (await db.query(
+      "SELECT * FROM audit_events WHERE request_id=$1 AND event_type='approval_refused'", [id])).rows;
+    expect(audit).toHaveLength(1);
+    expect(audit[0].detail.code).toBe("amount_exceeds_paid");
+    const rej = await rejectPOST(postAction("reject", action.id, { reviewer: "Rev", note: "Over amount." }),
+      { params: Promise.resolve({ id: String(action.id) }) });
+    expect(rej.status).toBe(200);
+    expect(await refundCount(1043)).toBe(0);
+  });
+
+  it("already-refunded pending refund proposal: approve 422, refund count unchanged, audit, then reject closes", async () => {
+    const id = await makeRequest(1, "Order 1046 arrived damaged. Refund please.");
+    expect(await refundCount(1046)).toBe(1);
+    const action = await insertAction(id, "refund", 1046, 3500, "pending_approval", "escalate");
+    const res = await approvePOST(postAction("approve", action.id, { reviewer: "Rev" }),
+      { params: Promise.resolve({ id: String(action.id) }) });
+    expect(res.status).toBe(422);
+    const body: any = await res.json();
+    expect(body.error.code).toBe("already_refunded");
+    expect(await refundCount(1046)).toBe(1);
+    const after = (await db.query("SELECT status FROM actions WHERE id=$1", [action.id])).rows[0];
+    expect(after.status).toBe("pending_approval");
+    const audit = (await db.query(
+      "SELECT * FROM audit_events WHERE request_id=$1 AND event_type='approval_refused'", [id])).rows;
+    expect(audit).toHaveLength(1);
+    expect(audit[0].detail.code).toBe("already_refunded");
+    const rej = await rejectPOST(postAction("reject", action.id, { reviewer: "Rev", note: "Already refunded." }),
+      { params: Promise.resolve({ id: String(action.id) }) });
+    expect(rej.status).toBe(200);
+    expect(await refundCount(1046)).toBe(1);
   });
 });

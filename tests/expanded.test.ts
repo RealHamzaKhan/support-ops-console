@@ -186,11 +186,12 @@ describe("agent tool error paths", () => {
       return { ok: true, status: 200, json: async () => ({ choices: [{ message }] }), text: async () => "" } as any;
     };
   };
-  it("double proposal in one run is refused, first action stands", async () => {
+  it("double proposal in one step is refused, first action stands", async () => {
     const fetchFn = stub([
-      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "propose_refund", arguments: JSON.stringify({ order_id: 1043, amount_cents: 8999, reason: "damaged" }) } }] },
-      { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "propose_cancellation", arguments: JSON.stringify({ order_id: 1044, reason: "changed mind" }) } }] },
-      { role: "assistant", content: "Done." },
+      { role: "assistant", content: null, tool_calls: [
+        { id: "c1", type: "function", function: { name: "propose_refund", arguments: JSON.stringify({ order_id: 1043, amount_cents: 8999, reason: "damaged" }) } },
+        { id: "c2", type: "function", function: { name: "propose_cancellation", arguments: JSON.stringify({ order_id: 1044, reason: "changed mind" }) } },
+      ] },
     ]);
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Order 1043 is damaged, refund it. Also cancel 1044." },
