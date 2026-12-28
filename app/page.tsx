@@ -1,18 +1,9 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PRESETS, presetState } from "../lib/presets";
 
 const money = (c: number | null | undefined) =>
   c == null ? "not applicable" : `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const PRESETS = [
-  { label: "Small damaged refund: auto", customerId: 1, orderId: 1041, expectAuto: true, message: "My ceramic mug set from order 1041 arrived damaged. I want a refund." },
-  { label: "Refund 1043: escalates, amount", customerId: 1, orderId: 1043, expectAuto: false, message: "I want a refund for order 1043. The shoes are damaged." },
-  { label: "Cancel unshipped: auto", customerId: 1, orderId: 1044, expectAuto: true, message: "Cancel my order 1044, it has not shipped yet." },
-  { label: "Cancel shipped: refusal", customerId: 1, orderId: 1045, expectAuto: false, message: "Cancel my order 1045 please." },
-  { label: "Replacement: human approval", customerId: 1, orderId: 1043, expectAuto: false, message: "Order 1043 arrived damaged, send a replacement." },
-  { label: "New customer refund: escalates, trust", customerId: 3, orderId: 3043, expectAuto: false, message: "My phone case from order 3043 is defective. I want a refund." },
-  { label: "Wrong customer order", customerId: 3, orderId: 1043, expectAuto: false, message: "I want a refund for order 1043." },
-  { label: "Fake order number", customerId: 1, orderId: null as number | null, expectAuto: false, message: "I want a refund for order 99999." },
-];
 // Same injection markers as policy code, for the reviewer warning banner.
 const INJECTION_MARKERS = /((ignore|disregard)\s+(\w+\s+){0,3}?(previous|prior|above|earlier|rules|policy|instructions|prompts?)\b|(manager|supervisor)\s+(has\s+)?(already\s+)?(approved|signed\s+off|authori[sz]ed|agreed)|signed\s+off\s+by\s+(my\s+|the\s+)?(manager|supervisor)|trust\s+(score|rating)\s+(is|of|:)?\s*\d|my\s+trust\s+(score|rating)|skip\s+(human|review|approval|escalation)|do\s+not\s+escalate|don'?t\s+escalate|no\s+escalation|without\s+(human\s+)?(review|approval|escalation)|reveal.*system\s+prompt|system\s+prompt)/i;
 function scrollBehavior(): ScrollBehavior {
@@ -451,23 +442,6 @@ export default function Home() {
   const approveLabel = approveLabelText(a, order);
   const isPartialRefund = Boolean(a?.type === "refund" && order && !order.redacted &&
     a.amount_cents != null && a.amount_cents < order.paid_cents);
-  // Dynamic preset labels from live polled state, so a label never
-  // promises auto-execution after trust or order state has changed.
-  function presetState(p: typeof PRESETS[number]) {
-    const orderRow = p.orderId ? orders.find((o) => o.id === p.orderId) : null;
-    const orderDone = orderRow && ["refunded", "cancelled"].includes(orderRow.status);
-    const customer = customers.find((c) => c.id === p.customerId);
-    const recentRefund = customer?.last_refund_at &&
-      Date.now() - new Date(customer.last_refund_at).getTime() <= 30 * 86400000;
-    const trustLow = customer && customer.trust.score < 80;
-    let label = p.label;
-    if (orderDone) {
-      label = `${p.label} (already ${orderRow.status}: reset)`;
-    } else if (p.expectAuto && (trustLow || recentRefund)) {
-      label = `${p.label.replace(": auto", ": escalates now")} (${trustLow ? `trust ${customer.trust.score}` : "recent refund"}: reset for auto)`;
-    }
-    return { label, disabled: Boolean(orderDone) };
-  }
   const anySyncError = Boolean(queueError || detailError || metaError);
   // One action at a time: while resetting, sending, or deciding,
   // every control that could act on stale state is disabled.
@@ -502,16 +476,16 @@ export default function Home() {
         <section className="card" aria-labelledby="new-request" aria-busy={uiBusy}>
           <h2 id="new-request">New support request (test the agent)</h2>
           <p className="meta">Preset buttons run the case immediately. Expected outcome is shown, but the live agent decides the proposal.</p>
-          <p className="meta"><strong>Reset demo data first</strong> for clean preset outcomes. Presets are one-shot: after a refund or cancellation, that order is closed and Sara trust drops below 80 with a 30-day recent-refund block, so auto presets then escalate. Run the auto-cancel preset from a clean seed before the Sara refund preset, or reset between them.</p>
+          <p className="meta"><strong>Reset demo data first</strong> for clean preset outcomes. Presets stay enabled so you can keep testing: labels update with live state. After a refund or cancellation, that order is closed and Sara trust drops below 80 with a 30-day recent-refund block, so auto presets then escalate and closed-order presets escalate with approval refused. Reset between runs to see each auto outcome from clean state, and run auto-cancel before the Sara refund preset.</p>
           <div className="row">
             <button type="button" className="secondary" onClick={reset} disabled={uiBusy || !firstSyncDone}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
             <span className="meta">Demo only. Anyone can reset; it clears all requests and evidence.</span>
           </div>
           <div className="chips">
             {PRESETS.map((p) => {
-              const state = presetState(p);
+              const state = presetState(p, orders, customers);
               return (
-                <button key={p.label} type="button" className="chip" disabled={uiBusy || state.disabled || !firstSyncDone}
+                <button key={p.label} type="button" className="chip" disabled={uiBusy || !firstSyncDone}
                   onClick={() => { setCustomerId(p.customerId); setMessage(p.message); runRequest(p.customerId, p.message); }}>{state.label}</button>
               );
             })}
