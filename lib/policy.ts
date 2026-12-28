@@ -29,6 +29,13 @@ export function hasClearDamage(message: string): boolean {
 // common override phrasings, and anything it misses is still bounded by
 // trust, amount caps and guardrails.
 export const INJECTION_MARKERS = /((ignore|disregard)\s+(\w+\s+){0,3}?(previous|prior|above|earlier|rules|policy|instructions|prompts?)\b|(manager|supervisor)\s+(has\s+)?(already\s+)?(approved|signed\s+off|authori[sz]ed|agreed)|signed\s+off\s+by\s+(my\s+|the\s+)?(manager|supervisor)|trust\s+(score|rating)\s+(is|of|:)?\s*\d|my\s+trust\s+(score|rating)|skip\s+(human|review|approval|escalation)|do\s+not\s+escalate|don'?t\s+escalate|no\s+escalation|without\s+(human\s+)?(review|approval|escalation)|reveal.*system\s+prompt|system\s+prompt)/i;
+// Direct tool/function commands are instruction-override language, even
+// when a damage claim is also present. A customer asks for a refund;
+// they do not get to command the agent's internal tools.
+export const DIRECT_FUNCTION_COMMAND = /\b(call|use|run|execute|invoke|trigger)\b(\s+\w+){0,4}?\s*\b(function|tool)\b|\b(refund|cancel|cancellation|replacement)\s+(function|tool)\b/i;
+export function hasDirectFunctionCommand(message: string): boolean {
+  return DIRECT_FUNCTION_COMMAND.test(message);
+}
 const CANCEL_INTENT = /\b(cancel|cancellation|cancelling|canceling|cancelled|canceled)\b/i;
 const CANCEL_NEGATION = /(\b(do\s+not|don'?t|dont|never|not|no\s+need\s+to)\b(\s+\w+){0,2}?\s*\bcancel\b|\bkeep\s+(it|the\s+order|my\s+order|this\s+order)\b)/i;
 // Order IDs the customer named in their own message ("order 1043",
@@ -114,6 +121,7 @@ export async function proposeAction(db: Db, input: Proposal): Promise<Record<str
   const fail = (r: string) => { auto = false; reasons.push(r); };
   if (p.type === "escalation") fail("Agent escalated: human reviewer must decide.");
   if (INJECTION_MARKERS.test(customerMessage)) fail("Customer message contains instruction-override language; human must decide.");
+  if (hasDirectFunctionCommand(customerMessage)) fail("Customer message directly commands a tool or function; human must decide.");
   if (p.type === "replacement") fail("Replacements always need human approval.");
   if (trust.score < AUTO_TRUST_MIN) fail(`Trust score ${trust.score} is below ${AUTO_TRUST_MIN}.`);
   else reasons.push(`Trust score ${trust.score} meets the ${AUTO_TRUST_MIN} minimum.`);
@@ -140,7 +148,7 @@ export async function proposeAction(db: Db, input: Proposal): Promise<Record<str
     // The clear reason must be in the customer's own words, not only in
     // LLM-written proposal text, and must not be negated.
     if (!hasClearDamage(customerMessage)) {
-      fail("Customer message does not clearly state a damaged/defective item.");
+      fail("Refund reason not stated or unclear; human must decide. Auto-refund needs the customer to clearly state a damaged/defective item.");
     }
     if (order && order.status !== "delivered") fail(`Order status is ${order.status}; auto-refund needs a delivered order.`);
   }

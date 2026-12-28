@@ -18,7 +18,7 @@ After a proposal, deterministic code in `lib/policy.ts` decides. Auto-execution 
 - Correct customer, amount not above paid amount, no prior successful refund, no replacement already sent for a refund, and no refund in the last 30 days.
 - No instruction-override language, and the message does not name a different order.
 
-Partial refunds and replacements always need human approval. A partial refund closes the order under the one-refund rule, so the policy reason, UI warning, and approve dialog all say the remainder can never be refunded. Anything failing any condition escalates with priority and plain policy reasons. Priority is high for amounts over $100, trust below 50, wrong customer, shipped or delivered cancellation, auto-execution failure, or stale cases.
+Partial refunds and replacements always need human approval. A partial refund closes the order under the one-refund rule, so warnings say the remainder can never be refunded. A refund with no stated cause is still proposed for the full amount with reason not stated, order attached, and policy escalates it for human approve or reject; direct tool or function commands also block auto-execution. Anything failing any condition escalates with priority and plain policy reasons.
 
 Trust score is 0 to 100, computed by `lib/trust.ts` from database facts only: order history up to 30 points, account age up to 20, refund health up to 30, and refund recency up to 20. The model never invents or changes it. The reviewer sees the score with a line-by-line breakdown. Amount alone was not enough: a small refund is low risk only when the customer is also trusted. Executed refunds update refund count and last-refund time in the same transaction, so repeat auto-refunds block themselves.
 

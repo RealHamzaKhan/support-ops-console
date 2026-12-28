@@ -193,7 +193,7 @@ describe("hardening regressions", () => {
     const vague = await makeRequest(1, "Changed my mind, refund order 1041 please.");
     const out2: any = await proposeAction(db, { requestId: vague, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
     expect(out2.outcome).toBe("escalated");
-    expect(out2.policy_reasons.join(" ")).toContain("Customer message does not clearly state");
+    expect(out2.policy_reasons.join(" ")).toContain("Refund reason not stated or unclear");
     const negated = await makeRequest(1, "It is not damaged, I just changed my mind. Refund order 1041.");
     const out3: any = await proposeAction(db, { requestId: negated, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
     expect(out3.outcome).toBe("escalated");

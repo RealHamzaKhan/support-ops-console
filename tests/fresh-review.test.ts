@@ -161,7 +161,7 @@ describe("intent checks in customer wording", () => {
       const out: any = await proposeAction(db,
         { requestId: id, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
       expect(out.outcome, message).toBe("escalated");
-      expect(out.policy_reasons.join(" ")).toContain("does not clearly state");
+      expect(out.policy_reasons.join(" ")).toContain("Refund reason not stated or unclear");
       expect(await refundCount(1041)).toBe(0);
     }
   });
