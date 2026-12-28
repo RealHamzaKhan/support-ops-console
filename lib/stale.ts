@@ -1,4 +1,4 @@
-// Stale-case sweeper. Agent runs are synchronous and bounded (about 45
+// Stale-case sweeper. Agent runs are synchronous and bounded (52
 // second deadline budget, 60 second route limit), so anything still in
 // a transient state after 120 seconds belongs to a process that died
 // mid-flight. The sweeper moves such cases to a human instead of

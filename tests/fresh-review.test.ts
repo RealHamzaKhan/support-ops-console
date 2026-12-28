@@ -293,9 +293,9 @@ describe("agent deadline, token cap, tool cap and final text", () => {
     };
   };
 
-  it("attempt timeout is min(15s, remaining) and budget is about 45s", () => {
-    expect(AGENT_DEADLINE_MS).toBe(45000);
-    expect(attemptTimeoutMs(60000)).toBe(15000);
+  it("attempt timeout is min(20s, remaining) and budget is 52s inside the 60s route limit", () => {
+    expect(AGENT_DEADLINE_MS).toBe(52000);
+    expect(attemptTimeoutMs(60000)).toBe(20000);
     expect(attemptTimeoutMs(3000)).toBe(3000);
     expect(attemptTimeoutMs(-5)).toBe(0);
   });

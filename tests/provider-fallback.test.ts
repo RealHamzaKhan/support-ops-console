@@ -133,7 +133,8 @@ describe("provider fallback", () => {
   });
 
   it("both providers fail: clear error, human escalation, no fake result, no refund", async () => {
-    const fetchFn = routedStub([{ __status: 429 }], [{ __status: 503 }]);
+    const calls: string[] = [];
+    const fetchFn = routedStub([{ __status: 429 }], [{ __status: 503 }], calls);
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
       { ...OPTS, fetchFn: fetchFn as any });
@@ -143,6 +144,8 @@ describe("provider fallback", () => {
     expect(detail.runs[0].status).toBe("failed");
     expect(detail.runs[0].error).toContain("primary primary-model: HTTP 429");
     expect(detail.runs[0].error).toContain("fallback fallback-model: HTTP 503");
+    // 503 is transient, so the fallback model gets one second pass.
+    expect(calls).toEqual([PRIMARY, FALLBACK, FALLBACK]);
     expect(await refundCount(1041)).toBe(0);
   });
 
@@ -317,8 +320,11 @@ describe("model rotation", () => {
     expect(detail.action.status).toBe("pending_approval");
     expect(detail.request.status).toBe("escalated");
     expect(detail.runs[0].status).toBe("failed");
+    // fb-a failed with transient 500, so it gets one second pass.
+    // fb-b failed with 404 (no endpoint), so it does not.
     expect(attempts).toEqual([
-      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b",
+      "fallback:fb-a"]);
     for (const part of ["primary model-a: HTTP 404", "primary model-b: HTTP 429",
                         "fallback fb-a: HTTP 500", "fallback fb-b: HTTP 404"]) {
       expect(detail.runs[0].error).toContain(part);
@@ -335,6 +341,116 @@ describe("model rotation", () => {
     expect(attempts).toEqual(["primary:only-model"]);
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].error).toContain("primary only-model: HTTP 404");
+  });
+});
+
+describe("fallback second pass", () => {
+  function modelStub2(queues: Record<string, Step[]>, attempts: string[] = []) {
+    const state: Record<string, Step[]> = {};
+    for (const [k, v] of Object.entries(queues)) state[k] = [...v];
+    return async (url: string, init: any) => {
+      const base = String(url).replace(/\/chat\/completions$/, "");
+      const model = JSON.parse(init.body).model;
+      attempts.push(`${base === PRIMARY ? "primary" : "fallback"}:${model}`);
+      const queue = state[`${base}|${model}`];
+      if (!queue) throw new Error(`unexpected attempt ${base} ${model}`);
+      const item = queue.length > 1 ? queue.shift() : queue[0];
+      if (item instanceof Error) throw item;
+      if (item?.__status) return { ok: false, status: item.__status, json: async () => ({}), text: async () => "provider error" } as any;
+      if (item?.__malformed) return { ok: true, status: 200, json: async () => ({ nope: true }), text: async () => "" } as any;
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: item }] }), text: async () => "" } as any;
+    };
+  }
+  const SECOND_OPTS = {
+    apiKey: "primary-key", baseUrl: PRIMARY, model: "primary-model",
+    fallback: { apiKey: "fallback-key", baseUrl: FALLBACK, model: "lightning,nano" },
+  };
+
+  it("screenshot sequence: lightning timeout, nano malformed, lightning succeeds on second pass", async () => {
+    const timeout = new Error("timed out"); timeout.name = "TimeoutError";
+    const attempts: string[] = [];
+    const fetchFn = modelStub2({
+      [`${PRIMARY}|primary-model`]: [{ __status: 429 }],
+      [`${FALLBACK}|lightning`]: [timeout,
+        toolMsg("s1", "propose_refund", { order_id: 1041, amount_cents: 1800, reason: "damaged item" })],
+      [`${FALLBACK}|nano`]: [{ __malformed: true }],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
+      { ...SECOND_OPTS, fetchFn: fetchFn as any });
+    expect(attempts).toEqual([
+      "primary:primary-model", "fallback:lightning", "fallback:nano", "fallback:lightning"]);
+    expect(detail.action.type).toBe("refund");
+    expect(detail.action.status).toBe("auto_executed");
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.runs[0].model).toBe("lightning");
+    // Tool ran exactly once, only after the successful response.
+    expect(detail.tool_calls).toHaveLength(1);
+    expect(await refundCount(1041)).toBe(1);
+    const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
+    expect(events.map((e: any) => e.detail.reason)).toEqual(["http_429", "timeout", "malformed"]);
+    expect(events[2].detail).toMatchObject({ from_model: "nano", to_model: "lightning" });
+  });
+
+  it("malformed on both fallback models, then same model succeeds on second pass", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub2({
+      [`${PRIMARY}|primary-model`]: [{ __status: 429 }],
+      [`${FALLBACK}|lightning`]: [{ __malformed: true },
+        toolMsg("s1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 })],
+      [`${FALLBACK}|nano`]: [{ __malformed: true }],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Something is wrong with order 1043." },
+      { ...SECOND_OPTS, fetchFn: fetchFn as any });
+    expect(attempts).toEqual([
+      "primary:primary-model", "fallback:lightning", "fallback:nano", "fallback:lightning"]);
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.tool_calls).toHaveLength(1);
+    expect(detail.tool_calls[0].model).toBe("lightning");
+  });
+
+  it("all attempts fail including second pass: escalates, zero refunds, bounded attempts", async () => {
+    const timeout = new Error("timed out"); timeout.name = "TimeoutError";
+    const attempts: string[] = [];
+    const fetchFn = modelStub2({
+      [`${PRIMARY}|primary-model`]: [{ __status: 429 }],
+      [`${FALLBACK}|lightning`]: [timeout],
+      [`${FALLBACK}|nano`]: [{ __status: 503 }],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
+      { ...SECOND_OPTS, fetchFn: fetchFn as any });
+    // One second pass over both transiently failed fallback models,
+    // then it stops. No third pass.
+    expect(attempts).toEqual([
+      "primary:primary-model", "fallback:lightning", "fallback:nano",
+      "fallback:lightning", "fallback:nano"]);
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.action.status).toBe("pending_approval");
+    expect(detail.runs[0].status).toBe("failed");
+    expect(await refundCount(1041)).toBe(0);
+  });
+
+  it("key-level fallback failure gets no second pass on the same key", async () => {
+    const timeout = new Error("timed out"); timeout.name = "TimeoutError";
+    const attempts: string[] = [];
+    const fetchFn = modelStub2({
+      [`${PRIMARY}|primary-model`]: [{ __status: 429 }],
+      [`${FALLBACK}|lightning`]: [timeout],
+      [`${FALLBACK}|nano`]: [{ __status: 401 }],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
+      { ...SECOND_OPTS, fetchFn: fetchFn as any });
+    // Lightning timed out, but nano then proved the fallback key is
+    // bad, so the second pass is cancelled entirely.
+    expect(attempts).toEqual([
+      "primary:primary-model", "fallback:lightning", "fallback:nano"]);
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].status).toBe("failed");
+    expect(await refundCount(1041)).toBe(0);
   });
 });
 

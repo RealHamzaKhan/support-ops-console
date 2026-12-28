@@ -13,11 +13,15 @@ import { proposeAction } from "./policy";
 // single OpenRouter free model returned HTTP 404, so LLM_MODEL is a
 // comma-separated rotation list. If a call fails before any tool from
 // that step has run, the step retries with the next model, then the
-// optional fallback provider's models (LLM_FALLBACK_*). Tools execute
-// only after a provider response is received, so a retry can never
-// re-run a tool or duplicate a proposal; the one-action-per-request
-// unique constraint is the second barrier. Attempts are capped at 4
-// primary models plus 4 fallback models per step.
+// optional fallback provider's models (LLM_FALLBACK_*). Fallback models
+// that fail transiently get one second pass in the same step, because
+// live NVIDIA calls have timed out or returned malformed output and
+// then served normally moments later. Tools execute only after a
+// provider response is received, so a retry can never re-run a tool or
+// duplicate a proposal; the one-action-per-request unique constraint
+// is the second barrier. Attempts are capped at 4 primary models plus
+// 4 fallback models, plus at most one second pass over the fallback
+// models that failed transiently, per step.
 export const LLM_DEFAULTS = {
   baseUrl: "https://openrouter.ai/api/v1",
   model: "openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free",
@@ -25,13 +29,28 @@ export const LLM_DEFAULTS = {
 export const MAX_PRIMARY_MODELS = 4;
 export const MAX_FALLBACK_MODELS = 4;
 // Total wall-clock budget for one agent run across all steps and model
-// attempts. Each attempt gets min(15s, remaining budget), and no new
-// attempt starts once the budget is exhausted; the run then fails into
-// the normal human escalation path instead of hanging.
-export const AGENT_DEADLINE_MS = 45000;
+// attempts. The requests route sets maxDuration 60 seconds, so the
+// agent budget is 52 seconds, leaving about 8 seconds for database
+// work and the HTTP response. Each attempt gets min(20s, remaining
+// budget): live fallback calls have needed more than the old 15s cap,
+// and a 20s cap still leaves room for a second-pass retry inside the
+// budget. No new attempt starts once the budget is exhausted; the run
+// then fails into the normal human escalation path instead of hanging.
+export const AGENT_DEADLINE_MS = 52000;
+export const ATTEMPT_TIMEOUT_MS = 20000;
 export const MAX_TOOL_CALLS_PER_STEP = 4;
 export function attemptTimeoutMs(remainingMs: number): number {
-  return Math.max(0, Math.min(15000, remainingMs));
+  return Math.max(0, Math.min(ATTEMPT_TIMEOUT_MS, remainingMs));
+}
+// Fallback failures worth one second pass: capacity, outage, retired
+// model, timeout, network and malformed output can all clear moments
+// later. Key-level 401/403/402 never retry on the same provider, and
+// 404 means the model has no endpoint, so neither gets a second pass.
+export function secondPassEligible(category: string): boolean {
+  return category === "timeout" || category === "network" ||
+    category === "malformed" || category === "http_408" ||
+    category === "http_410" || category === "http_429" ||
+    /^http_5\d\d$/.test(category);
 }
 export function parseModels(value: string, cap: number): string[] {
   return [...new Set(value.split(",").map((m) => m.trim()).filter(Boolean))].slice(0, cap);
@@ -142,6 +161,11 @@ async function callLlmStep(
   const attempts: LlmProviderConfig[] = providers.flatMap((provider) =>
     (provider.models.length ? provider.models : [provider.model]).map((model) => ({ ...provider, model })));
   const failures: string[] = [];
+  // Fallback models that failed transiently, in first-pass order, for
+  // one second pass after the first pass is exhausted. A key-level
+  // fallback failure clears the list: the same key cannot succeed.
+  const secondPass: LlmProviderConfig[] = [];
+  let secondPassStarted = false;
   for (let i = 0; i < attempts.length; i++) {
     const provider = attempts[i];
     // Deadline budget: never start a new attempt with no time left.
@@ -193,6 +217,12 @@ async function callLlmStep(
       const err = e instanceof ProviderError ? e : new ProviderError("network", "network error", true);
       failures.push(`${provider.label} ${provider.model}: ${err.message}`);
       if (!err.retryable) break;
+      if (provider.label === "fallback" && err.skipProvider) secondPass.length = 0;
+      if (!secondPassStarted && provider.label === "fallback" &&
+          !err.skipProvider && secondPassEligible(err.category) &&
+          !secondPass.some((p) => p.baseUrl === provider.baseUrl && p.model === provider.model)) {
+        secondPass.push(provider);
+      }
       // Next attempt: next model, or first model of the next provider
       // when this failure is key-level.
       let nextIndex = i + 1;
@@ -201,6 +231,14 @@ async function callLlmStep(
                attempts[nextIndex].label === provider.label &&
                attempts[nextIndex].baseUrl === provider.baseUrl &&
                attempts[nextIndex].apiKey === provider.apiKey) nextIndex++;
+      }
+      // First pass exhausted: append the transiently failed fallback
+      // models once, in order, for a second pass in this same step. No
+      // tool from this step has run yet, so this cannot duplicate one.
+      if (nextIndex >= attempts.length && !secondPassStarted && secondPass.length > 0) {
+        secondPassStarted = true;
+        attempts.push(...secondPass);
+        nextIndex = i + 1;
       }
       const next = attempts[nextIndex];
       if (!next) break;
