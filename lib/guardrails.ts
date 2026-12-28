@@ -54,6 +54,39 @@ export async function executeAction(tx: Db, action: ActionRow): Promise<Record<s
   if (order.customer_id !== requesterId) {
     throw new GuardrailError("wrong_customer", `Order ${order.id} belongs to a different customer.`);
   }
+  // Lock the customer row after the action and order rows (consistent
+  // lock order everywhere: action, then order, then customer, so no
+  // deadlock cycle). This serializes executions for the same customer
+  // across different orders, which the per-order lock cannot do.
+  await tx.query("SELECT id FROM customers WHERE id=$1 FOR UPDATE", [requesterId]);
+  if (action.policy_decision === "auto") {
+    // Re-check the recent-refund and daily auto limits inside the lock.
+    // Policy checked them before insert, but two concurrent auto actions
+    // on different orders for one customer could both pass that check;
+    // the loser must escalate here instead of executing. Human approval
+    // (policy_decision escalate) is deliberately not blocked by this.
+    const recent = await tx.query(
+      `SELECT count(*)::int AS n FROM refunds r
+       JOIN orders o ON o.id = r.order_id
+       WHERE o.customer_id=$1 AND r.status='succeeded' AND r.order_id <> $2
+         AND r.created_at >= now() - interval '30 days'`,
+      [requesterId, order.id]);
+    if (recent.rows[0].n > 0) {
+      throw new GuardrailError("recent_refund_auto_block",
+        "Customer already had a refund in the last 30 days on another order; auto-execution is blocked.");
+    }
+    const today = await tx.query(
+      `SELECT COALESCE(sum(a.amount_cents),0)::int AS total FROM actions a
+       JOIN support_requests sr ON sr.id = a.request_id
+       WHERE sr.customer_id=$1 AND a.policy_decision='auto' AND a.status='auto_executed'
+         AND a.updated_at >= date_trunc('day', now())`,
+      [requesterId]);
+    const thisAmount = action.amount_cents ?? order.paid_cents;
+    if (today.rows[0].total + thisAmount > 5000) {
+      throw new GuardrailError("auto_daily_limit",
+        "Auto-executed actions for this customer today would total over $50; auto-execution is blocked.");
+    }
+  }
   const prior = await tx.query(
     "SELECT COALESCE(sum(amount_cents),0)::int AS total, count(*)::int AS n FROM refunds WHERE order_id=$1 AND status='succeeded'",
     [order.id],
@@ -154,9 +187,9 @@ async function auditRefusedAttempt(db: Db, actionId: number, eventType: string, 
   } catch { /* audit of a refused attempt must never mask the refusal */ }
 }
 
-export async function approveAction(db: Db, actionId: number, reviewer: string) {
+export async function approveAction(db: Db, actionId: number, reviewer: string, note = "") {
   try {
-    return await approveActionTx(db, actionId, reviewer);
+    return await approveActionTx(db, actionId, reviewer, note);
   } catch (e: any) {
     if (e instanceof GuardrailError && e.code !== "action_not_found") {
       await auditRefusedAttempt(db, actionId, "approval_refused", { reviewer, code: e.code, message: e.message });
@@ -165,12 +198,12 @@ export async function approveAction(db: Db, actionId: number, reviewer: string) 
   }
 }
 
-async function approveActionTx(db: Db, actionId: number, reviewer: string) {
+async function approveActionTx(db: Db, actionId: number, reviewer: string, note: string) {
   return db.transaction(async (tx) => {
     const upd = await tx.query(
-      `UPDATE actions SET status='approved', reviewer=$2, reviewed_at=now(), updated_at=now()
+      `UPDATE actions SET status='approved', reviewer=$2, review_note=$3, reviewed_at=now(), updated_at=now()
        WHERE id=$1 AND status='pending_approval' AND policy_decision='escalate' RETURNING *`,
-      [actionId, reviewer],
+      [actionId, reviewer, note || null],
     );
     if (upd.rows.length === 0) {
       const cur = await tx.query("SELECT * FROM actions WHERE id=$1", [actionId]);
@@ -185,7 +218,7 @@ async function approveActionTx(db: Db, actionId: number, reviewer: string) {
     await tx.query("UPDATE actions SET execution_result=$2::jsonb, updated_at=now() WHERE id=$1",
       [actionId, JSON.stringify(result)]);
     await tx.query("UPDATE support_requests SET status='completed', updated_at=now() WHERE id=$1", [action.request_id]);
-    await audit(tx, action.request_id, actionId, "action_approved_and_executed", { reviewer, result });
+    await audit(tx, action.request_id, actionId, "action_approved_and_executed", { reviewer, note: note || undefined, result });
     const final = await tx.query("SELECT * FROM actions WHERE id=$1", [actionId]);
     return final.rows[0];
   });

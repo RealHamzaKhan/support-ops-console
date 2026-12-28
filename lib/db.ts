@@ -23,7 +23,10 @@ async function createDb(): Promise<Db> {
   let db: Db;
   if (url) {
     const { Pool } = await import("pg");
-    const pool = new Pool({ connectionString: url, max: 5, statement_timeout: 15000, lock_timeout: 5000 } as any);
+    const pool = new Pool({ connectionString: url, max: 5, statement_timeout: 15000, lock_timeout: 5000, connectionTimeoutMillis: 5000 } as any);
+    // An idle client error must not crash the process as an unhandled
+    // pool error event. Log it; the pool replaces the client.
+    pool.on("error", (err: Error) => { console.error("PostgreSQL pool idle client error:", err.message); });
     const wrap = (client: any, inTransaction: boolean): Db => ({
       query: async (sql, params) => client.query(sql, params),
       exec: async (sql) => { await client.query(sql); },
@@ -32,15 +35,21 @@ async function createDb(): Promise<Db> {
         // grabbing a second pool connection.
         if (inTransaction) return fn(wrap(client, true));
         const c = await pool.connect();
+        let failure: unknown = null;
         try {
           await c.query("BEGIN");
           const out = await fn(wrap(c, true));
           await c.query("COMMIT");
           return out;
         } catch (e) {
+          failure = e;
           await c.query("ROLLBACK").catch(() => {});
           throw e;
-        } finally { c.release(); }
+        } finally {
+          // Release with the error on failure so a client in a bad state
+          // is destroyed instead of returning to the pool.
+          if (failure) c.release(failure as Error); else c.release();
+        }
       },
     });
     db = wrap(pool, false);

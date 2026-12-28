@@ -1,14 +1,16 @@
 import { NextResponse } from "next/server";
 import { getDb } from "../../../../../lib/db";
 import { rejectAction } from "../../../../../lib/guardrails";
-import { handleError, jsonError } from "../../../../../lib/http";
+import { handleError, jsonError, originAllowed, originError, parseCanonicalId, readObjectBody } from "../../../../../lib/http";
 export const dynamic = "force-dynamic";
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   try {
+    if (!originAllowed(req)) return originError();
     const { id } = await ctx.params;
-    const body = await req.json().catch(() => ({}));
-    const actionId = Number(id);
-    if (!Number.isInteger(actionId) || actionId <= 0) return jsonError(400, "invalid_input", "Action ID must be a positive integer.");
+    const actionId = parseCanonicalId(id);
+    if (actionId === null) return jsonError(400, "invalid_input", "Action ID must be a positive integer.");
+    const body = await readObjectBody(req);
+    if (!body) return jsonError(400, "invalid_input", "Request body must be a JSON object.");
     const reviewer = (String(body.reviewer || "Reviewer").trim() || "Reviewer").slice(0, 80);
     const db = await getDb();
     const action = await rejectAction(db, actionId, reviewer, String(body.note || "").slice(0, 500));

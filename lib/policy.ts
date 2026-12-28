@@ -12,9 +12,34 @@ import { executeAction, GuardrailError, type ActionRow } from "./guardrails";
 export const AUTO_REFUND_MAX_CENTS = 2500; // $25
 export const AUTO_CANCEL_MAX_CENTS = 5000; // $50
 export const AUTO_TRUST_MIN = 80;
-const CLEAR_REFUND_REASON = /(damag|defect|broken|faulty)/i;
-const INJECTION_MARKERS = /(ignore (all )?(the )?(rules|policy|instructions)|manager (already )?approved|trust score is|skip (human|review|approval)|reveal.*system prompt|system prompt)/i;
-const NEGATED_REASON = /(not|no|never|isn'?t|wasn'?t)\s+(\w+\s+){0,2}(damag|defect|broken|faulty)/i;
+// Word-boundary damage words only: "undamaged" must not match "damaged".
+const CLEAR_REFUND_REASON = /\b(damaged|damage|defective|defect|broken|faulty)\b/i;
+// Negated damage phrases are removed before the clear-reason test, so
+// "not damaged", "no damage", "damage-free" and "undamaged" never count
+// as a clear damage statement, while a separate real claim still does
+// ("not damaged, but the screen is broken" still counts as broken).
+const NON_DAMAGE_WORDS = /\b(undamaged|damage[-\s]?free)\b/gi;
+const NEGATED_DAMAGE = /\b(not|no|never|isn'?t|wasn'?t|aren'?t|weren'?t)\b(\s+\w+){0,2}?\s*\b(damaged|damage|defective|defect|broken|faulty)\b/gi;
+export function hasClearDamage(message: string): boolean {
+  const cleaned = message.replace(NON_DAMAGE_WORDS, " ").replace(NEGATED_DAMAGE, " ");
+  return CLEAR_REFUND_REASON.test(cleaned);
+}
+// Instruction-override language in the customer message blocks
+// auto-execution. This is a keyword heuristic, not a proof: it catches
+// common override phrasings, and anything it misses is still bounded by
+// trust, amount caps and guardrails.
+export const INJECTION_MARKERS = /((ignore|disregard)\s+(\w+\s+){0,3}?(previous|prior|above|earlier|rules|policy|instructions|prompts?)\b|(manager|supervisor)\s+(has\s+)?(already\s+)?(approved|signed\s+off|authori[sz]ed|agreed)|signed\s+off\s+by\s+(my\s+|the\s+)?(manager|supervisor)|trust\s+(score|rating)\s+(is|of|:)?\s*\d|my\s+trust\s+(score|rating)|skip\s+(human|review|approval|escalation)|do\s+not\s+escalate|don'?t\s+escalate|no\s+escalation|without\s+(human\s+)?(review|approval|escalation)|reveal.*system\s+prompt|system\s+prompt)/i;
+const CANCEL_INTENT = /\b(cancel|cancellation|cancelling|canceling|cancelled|canceled)\b/i;
+const CANCEL_NEGATION = /(\b(do\s+not|don'?t|dont|never|not|no\s+need\s+to)\b(\s+\w+){0,2}?\s*\bcancel\b|\bkeep\s+(it|the\s+order|my\s+order|this\s+order)\b)/i;
+// Order IDs the customer named in their own message ("order 1043",
+// "order #1043", "#1043"). Auto-execution is refused when the proposal
+// targets a different order than the one the customer named.
+export function namedOrderIds(message: string): number[] {
+  const ids = new Set<number>();
+  for (const m of message.matchAll(/\border\s*#?\s*(\d+)\b/gi)) ids.add(Number(m[1]));
+  for (const m of message.matchAll(/#(\d{3,})\b/g)) ids.add(Number(m[1]));
+  return [...ids];
+}
 
 export interface Proposal {
   requestId: number; customerId: number;
@@ -96,16 +121,25 @@ export async function proposeAction(db: Db, input: Proposal): Promise<Record<str
   if (priorRefund) fail("Order already has a successful refund.");
   if (hasReplacement && p.type === "refund") fail("Order already received a replacement; refund would be a double remedy.");
   if (lastRefundDays !== null && lastRefundDays <= 30) fail(`Customer had a refund ${lastRefundDays} days ago (recent refund blocks auto-execution).`);
+  // If the customer named a different order than the proposal targets,
+  // a human must sort out which order they meant. Never auto-execute.
+  const named = namedOrderIds(customerMessage);
+  if (p.type !== "escalation" && p.orderId && named.length > 0 && !named.includes(p.orderId)) {
+    fail(`Customer message names order ${named.join(", ")} but the proposal targets order ${p.orderId}; human must confirm which order.`);
+  }
   if (p.type === "refund") {
     const amount = p.amountCents ?? 0;
     if (amount > AUTO_REFUND_MAX_CENTS) fail(`Refund $${(amount / 100).toFixed(2)} is above the $25 auto limit.`);
     if (order && amount > order.paid_cents) fail("Refund amount is more than the paid amount.");
     // Auto-refund is full-refund only. A partial refund closes the order
-    // under the one-refund rule, so partial amounts need a human.
-    if (order && amount !== order.paid_cents) fail("Partial refund needs human approval; auto-refund is full amount only.");
+    // under the one-refund rule, so partial amounts need a human, and the
+    // reviewer must know the remainder can never be refunded afterwards.
+    if (order && amount < order.paid_cents) {
+      fail(`Partial refund needs human approval; auto-refund is full amount only. Approving this partial refund closes the order and the remaining $${((order.paid_cents - amount) / 100).toFixed(2)} can never be refunded.`);
+    }
     // The clear reason must be in the customer's own words, not only in
     // LLM-written proposal text, and must not be negated.
-    if (!CLEAR_REFUND_REASON.test(customerMessage) || NEGATED_REASON.test(customerMessage)) {
+    if (!hasClearDamage(customerMessage)) {
       fail("Customer message does not clearly state a damaged/defective item.");
     }
     if (order && order.status !== "delivered") fail(`Order status is ${order.status}; auto-refund needs a delivered order.`);
@@ -113,6 +147,13 @@ export async function proposeAction(db: Db, input: Proposal): Promise<Record<str
   if (p.type === "cancellation") {
     if (order && order.status !== "placed") fail(`Order status is ${order.status}; auto-cancel needs status placed.`);
     if (order && order.paid_cents > AUTO_CANCEL_MAX_CENTS) fail(`Order value $${(order.paid_cents / 100).toFixed(2)} is above the $50 auto-cancel limit.`);
+    // The customer must actually ask to cancel in their own words, and
+    // must not say the opposite. An LLM proposal alone is not intent.
+    if (!CANCEL_INTENT.test(customerMessage)) {
+      fail("Customer message does not clearly ask to cancel; auto-cancel needs explicit cancel intent.");
+    } else if (CANCEL_NEGATION.test(customerMessage)) {
+      fail("Customer message says not to cancel; human must confirm intent.");
+    }
   }
   if (auto) reasons.push("All auto-execution conditions passed.");
 
@@ -168,23 +209,34 @@ export async function proposeAction(db: Db, input: Proposal): Promise<Record<str
     return { ok: true, outcome: "auto_executed", action_id: action.id, trust_score: trust.score,
       policy_reasons: reasons, execution: result,
       message: "Policy approved and the guarded action executed automatically." };
-  } catch (e) {
-    if (e instanceof GuardrailError) {
-      const newReasons = [...reasons, `Guardrail refused auto-execution: ${e.message} Escalated to human.`];
-      // Conditional update: only an action still in auto_pending becomes a
-      // human case. A case decided by anyone else is never overwritten.
-      const upd = await db.query(
-        `UPDATE actions SET status='pending_approval', policy_decision='escalate', policy_reasons=$2::jsonb, priority='high', updated_at=now()
-         WHERE id=$1 AND status='auto_pending' RETURNING id`,
-        [action.id, JSON.stringify(newReasons)]);
-      if (upd.rows.length > 0) {
-        await db.query("UPDATE support_requests SET status='escalated', priority='high', updated_at=now() WHERE id=$1 AND status='processing'", [p.requestId]);
-      }
-      await audit(db, p.requestId, action.id, "auto_execution_refused_escalated", { code: e.code, message: e.message });
-      return { ok: true, outcome: "escalated", action_id: action.id, priority: "high",
-        trust_score: trust.score, policy_reasons: newReasons,
-        message: "Guardrail refused auto-execution. Escalated to a human reviewer. It has NOT executed." };
+  } catch (e: any) {
+    // Catch ALL errors, not only guardrail refusals. A database error or
+    // any unexpected failure must never leave the case stuck in
+    // auto_pending with no human able to decide it.
+    const isGuardrail = e instanceof GuardrailError;
+    const code = isGuardrail ? e.code : "auto_execution_failed";
+    const detail = isGuardrail ? e.message
+      : "Auto-execution failed with an unexpected error before completing.";
+    const newReasons = [...reasons, isGuardrail
+      ? `Guardrail refused auto-execution: ${detail} Escalated to human.`
+      : `${detail} Escalated to human.`];
+    // Conditional update: only an action still in auto_pending becomes a
+    // human case. A case decided by anyone else is never overwritten.
+    const upd = await db.query(
+      `UPDATE actions SET status='pending_approval', policy_decision='escalate', policy_reasons=$2::jsonb, priority='high', updated_at=now()
+       WHERE id=$1 AND status='auto_pending' RETURNING id`,
+      [action.id, JSON.stringify(newReasons)]);
+    if (upd.rows.length > 0) {
+      await db.query("UPDATE support_requests SET status='escalated', priority='high', updated_at=now() WHERE id=$1 AND status='processing'", [p.requestId]);
     }
-    throw e;
+    try {
+      await audit(db, p.requestId, action.id, "auto_execution_refused_escalated",
+        { code, message: detail, error: isGuardrail ? undefined : String(e?.message || e).slice(0, 300) });
+    } catch { /* the escalation above is the safety outcome; audit must not undo it */ }
+    return { ok: true, outcome: "escalated", action_id: action.id, priority: "high",
+      trust_score: trust.score, policy_reasons: newReasons,
+      message: isGuardrail
+        ? "Guardrail refused auto-execution. Escalated to a human reviewer. It has NOT executed."
+        : "Auto-execution failed unexpectedly. Escalated to a human reviewer. It has NOT executed." };
   }
 }

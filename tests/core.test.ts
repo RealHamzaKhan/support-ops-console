@@ -54,7 +54,8 @@ describe("policy: auto vs escalate", () => {
     expect(out.policy_reasons.join(" ")).toContain("above the $25 auto limit");
   });
   it("trusted unshipped cancel auto-executes with refund", async () => {
-    const id = await makeRequest(1);
+    // Message must state cancel intent: auto-cancel now requires it.
+    const id = await makeRequest(1, "Cancel my order 1044, it has not shipped yet.");
     const out: any = await proposeAction(db, { requestId: id, customerId: 1, type: "cancellation", orderId: 1044, reason: "changed mind" });
     expect(out.outcome).toBe("auto_executed");
     const order = (await db.query("SELECT status FROM orders WHERE id=1044")).rows[0];

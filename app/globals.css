@@ -43,3 +43,12 @@ code{font-family:ui-monospace,monospace;font-size:12px;word-break:break-word}
 details summary{cursor:pointer;color:var(--info);font-weight:600;margin-top:4px}
 details code{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:640px){.kv{grid-template-columns:110px 1fr}.wrap{padding:12px}}
+.chip{min-height:36px;padding:8px 12px}
+@media(max-width:900px){
+  .detail-grid{display:flex;flex-direction:column}
+  .detail-side{order:-1}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
+}
