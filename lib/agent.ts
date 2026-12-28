@@ -8,19 +8,25 @@ import { audit } from "./db";
 import { computeTrustScore } from "./trust";
 import { proposeAction } from "./policy";
 
-// Primary provider defaults to Mistral: OpenAI-compatible chat completions
-// with tool calling and a generous free token allowance, which suits a
-// public demo that reviewers may run repeatedly. The free tier is rate
-// limited (about 1 request per second), so an optional second provider can
-// be configured with LLM_FALLBACK_* env vars. If a provider call fails
-// before any tool from that step has run, that one step is retried once on
-// the fallback. Tools are only executed after a provider response is
-// received, so a retry can never re-run a tool or duplicate a proposal;
-// the one-action-per-request unique constraint is the second barrier.
+// Primary provider defaults to OpenRouter free models. Live finding: a
+// Mistral free-plan key returned HTTP 402 (pay-as-you-go required), and a
+// single OpenRouter free model returned HTTP 404, so LLM_MODEL is a
+// comma-separated rotation list. If a call fails before any tool from
+// that step has run, the step retries with the next model, then the
+// optional fallback provider's models (LLM_FALLBACK_*). Tools execute
+// only after a provider response is received, so a retry can never
+// re-run a tool or duplicate a proposal; the one-action-per-request
+// unique constraint is the second barrier. Attempts are capped at 4
+// primary models plus 2 fallback models per step.
 export const LLM_DEFAULTS = {
-  baseUrl: "https://api.mistral.ai/v1",
-  model: "mistral-small-latest",
+  baseUrl: "https://openrouter.ai/api/v1",
+  model: "openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free",
 };
+export const MAX_PRIMARY_MODELS = 4;
+export const MAX_FALLBACK_MODELS = 2;
+export function parseModels(value: string, cap: number): string[] {
+  return [...new Set(value.split(",").map((m) => m.trim()).filter(Boolean))].slice(0, cap);
+}
 export function llmConfigured() {
   return Boolean(process.env.LLM_API_KEY || process.env.LLM_FALLBACK_API_KEY);
 }
@@ -29,7 +35,9 @@ export interface LlmProviderConfig {
   label: "primary" | "fallback";
   baseUrl: string;
   apiKey: string;
+  // First model in the rotation; `models` is the full capped list.
   model: string;
+  models: string[];
 }
 export interface AgentOptions {
   fetchFn?: typeof fetch;
@@ -48,18 +56,26 @@ export function resolveProviders(opts: AgentOptions = {}): LlmProviderConfig[] {
   const primaryKey = opts.apiKey ?? process.env.LLM_API_KEY;
   const primaryBase = opts.baseUrl || process.env.LLM_BASE_URL || LLM_DEFAULTS.baseUrl;
   const primaryModel = opts.model || process.env.LLM_MODEL || LLM_DEFAULTS.model;
-  if (primaryKey) providers.push({ label: "primary", baseUrl: primaryBase, apiKey: primaryKey, model: primaryModel });
+  const primaryModels = parseModels(primaryModel, MAX_PRIMARY_MODELS);
+  if (primaryKey) providers.push({ label: "primary", baseUrl: primaryBase, apiKey: primaryKey,
+    model: primaryModels[0] || LLM_DEFAULTS.model, models: primaryModels });
   if (opts.fallback !== null) {
     const fallbackKey = opts.fallback?.apiKey ?? process.env.LLM_FALLBACK_API_KEY;
     if (fallbackKey) {
+      const fallbackModels = parseModels(
+        opts.fallback?.model || process.env.LLM_FALLBACK_MODEL || primaryModel, MAX_FALLBACK_MODELS);
       const fallback: LlmProviderConfig = {
         label: "fallback",
         baseUrl: opts.fallback?.baseUrl || process.env.LLM_FALLBACK_BASE_URL || primaryBase,
         apiKey: fallbackKey,
-        model: opts.fallback?.model || process.env.LLM_FALLBACK_MODEL || primaryModel,
+        model: fallbackModels[0] || primaryModels[0] || LLM_DEFAULTS.model,
+        models: fallbackModels,
       };
+      // Same base+key with fallback models already in the primary
+      // rotation adds no new attempt, so drop it.
       const duplicate = providers.some((p) =>
-        p.baseUrl === fallback.baseUrl && p.apiKey === fallback.apiKey && p.model === fallback.model);
+        p.baseUrl === fallback.baseUrl && p.apiKey === fallback.apiKey &&
+        fallback.models.every((m) => p.models.includes(m)));
       if (!duplicate) providers.push(fallback);
     }
   }
@@ -69,8 +85,11 @@ export function resolveProviders(opts: AgentOptions = {}): LlmProviderConfig[] {
 class ProviderError extends Error {
   category: string;
   retryable: boolean;
-  constructor(category: string, message: string, retryable: boolean) {
-    super(message); this.category = category; this.retryable = retryable;
+  // Auth/payment failures (401/403/402) are key-level: rotating models on
+  // the same key cannot help, so skip straight to the next provider.
+  skipProvider: boolean;
+  constructor(category: string, message: string, retryable: boolean, skipProvider = false) {
+    super(message); this.category = category; this.retryable = retryable; this.skipProvider = skipProvider;
   }
 }
 
@@ -106,9 +125,13 @@ async function callLlmStep(
   messages: any[],
   onFallback: (info: { from: LlmProviderConfig; to: LlmProviderConfig; category: string }) => Promise<void>,
 ): Promise<{ msg: any; provider: LlmProviderConfig }> {
+  // Flatten to capped attempts: primary models in order, then fallback
+  // provider models. Each attempt carries its exact model for tracing.
+  const attempts: LlmProviderConfig[] = providers.flatMap((provider) =>
+    (provider.models.length ? provider.models : [provider.model]).map((model) => ({ ...provider, model })));
   const failures: string[] = [];
-  for (let i = 0; i < providers.length; i++) {
-    const provider = providers[i];
+  for (let i = 0; i < attempts.length; i++) {
+    const provider = attempts[i];
     try {
       let res: Response;
       try {
@@ -126,8 +149,13 @@ async function callLlmStep(
       if (!res.ok) {
         // Consume the body but never persist or surface provider text.
         try { await res.text(); } catch { /* ignore */ }
-        const retryable = res.status === 429 || res.status >= 500 || res.status === 401 || res.status === 403;
-        throw new ProviderError(`http_${res.status}`, `HTTP ${res.status}`, retryable);
+        // 404: free model vanished or has no endpoint, rotate model.
+        // 429/5xx: capacity or outage, rotate model then provider.
+        // 401/403/402: key-level failure, skip remaining models on this
+        // provider and try the next provider only.
+        const skipProvider = res.status === 401 || res.status === 403 || res.status === 402;
+        const retryable = skipProvider || res.status === 404 || res.status === 429 || res.status >= 500;
+        throw new ProviderError(`http_${res.status}`, `HTTP ${res.status}`, retryable, skipProvider);
       }
       let data: any;
       try { data = await res.json(); } catch {
@@ -143,9 +171,20 @@ async function callLlmStep(
     } catch (e: any) {
       const err = e instanceof ProviderError ? e : new ProviderError("network", "network error", true);
       failures.push(`${provider.label} ${provider.model}: ${err.message}`);
-      const next = providers[i + 1];
-      if (!err.retryable || !next) break;
+      if (!err.retryable) break;
+      // Next attempt: next model, or first model of the next provider
+      // when this failure is key-level.
+      let nextIndex = i + 1;
+      if (err.skipProvider) {
+        while (nextIndex < attempts.length &&
+               attempts[nextIndex].label === provider.label &&
+               attempts[nextIndex].baseUrl === provider.baseUrl &&
+               attempts[nextIndex].apiKey === provider.apiKey) nextIndex++;
+      }
+      const next = attempts[nextIndex];
+      if (!next) break;
       await onFallback({ from: provider, to: next, category: err.category });
+      i = nextIndex - 1;
     }
   }
   throw new Error(`LLM provider failed (${failures.join("; ")}).`);
@@ -254,9 +293,9 @@ export async function createRequestAndRunAgent(
   try {
     if (providers.length === 0) throw new Error("LLM provider failed (no provider configured).");
     for (let step = 1; step <= 6; step++) {
-      // One provider call per step, retried once on the fallback only when
-      // the call itself failed. No tool from this step has run yet at that
-      // point, so the retry cannot duplicate a proposal or execution.
+      // One provider call per step, rotated to the next model/provider
+      // only when the call itself failed. No tool from this step has run
+      // yet at that point, so rotation cannot duplicate a proposal.
       const { msg, provider } = await callLlmStep(fetchFn, providers, messages, async (info) => {
         await audit(db, request.id, null, "llm_provider_fallback", {
           step, from: info.from.label, from_model: info.from.model,

@@ -14,19 +14,19 @@ Open http://localhost:3000. Requires Node.js 20 or newer. `npm ci` also works fo
 
 With no `DATABASE_URL`, the app uses PGlite (PostgreSQL in WASM) persisted under `.data/`, with schema and seed data created automatically. This fallback is for local runs and tests only. Production must set `DATABASE_URL` to a real PostgreSQL database (for example Neon), because serverless filesystems are not durable.
 
-The agent needs an OpenAI-compatible LLM key. The default provider is Mistral (`mistral-small-latest`), chosen for reviewer reliability: native tool calling, a generous free token allowance, and a stable hosted API, so repeated reviewer runs do not depend on a small daily quota. The Mistral free tier is rate limited to about 1 request per second, so an optional fallback provider (`LLM_FALLBACK_*`) is supported: if a primary call fails with HTTP 429, 5xx, an auth error, a timeout, or a malformed response, that step is retried once on the fallback before any tool from the step runs, so a retry cannot duplicate a proposal. Each run and tool call records which provider and model served it. Without any provider key, `POST /api/requests` returns a clear 503 `llm_not_configured` error. The app never fakes an agent result.
+The agent needs an OpenAI-compatible LLM key. Defaults target OpenRouter free models, so the deployment only needs `LLM_API_KEY`: `LLM_BASE_URL=https://openrouter.ai/api/v1` and `LLM_MODEL=openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free`. `LLM_MODEL` is a comma-separated rotation list (max 4 models tried per step), because free models disappear: live testing saw one free model return HTTP 404, and a Mistral free-plan key return HTTP 402 because API use there needs pay-as-you-go. If a call fails with HTTP 404, 429, 5xx, a timeout, or a malformed response, that step retries with the next model, then with the optional fallback provider models (`LLM_FALLBACK_*`, max 2), before any tool from the step runs, so rotation cannot duplicate a proposal. HTTP 401/403/402 are key-level failures, so remaining models on that key are skipped and only the next provider is tried. Each run and tool call records which provider and model served it, and rotation events are audit-logged. Without any provider key, `POST /api/requests` returns a clear 503 `llm_not_configured` error. The app never fakes an agent result.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | unset (local PGlite) | PostgreSQL connection string, for example Neon |
-| `LLM_BASE_URL` | `https://api.mistral.ai/v1` | Primary OpenAI-compatible API base URL (Mistral) |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | Primary OpenAI-compatible API base URL (OpenRouter) |
 | `LLM_API_KEY` | required for agent | Primary provider API key |
-| `LLM_MODEL` | `mistral-small-latest` | Primary model with tool-calling support |
-| `LLM_FALLBACK_BASE_URL` | primary base URL | Fallback provider base URL, for example Groq or OpenRouter |
+| `LLM_MODEL` | `openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free` | Comma-separated primary model rotation, max 4 tried per step |
+| `LLM_FALLBACK_BASE_URL` | primary base URL | Fallback provider base URL, for example Groq or Mistral |
 | `LLM_FALLBACK_API_KEY` | unset | Fallback provider API key; setting only this reuses primary base URL and model with a second key |
-| `LLM_FALLBACK_MODEL` | primary model | Fallback model with tool-calling support |
+| `LLM_FALLBACK_MODEL` | primary model list | Comma-separated fallback model rotation, max 2 tried per step |
 
 ## Demo data and reset
 
@@ -50,7 +50,7 @@ curl -X POST http://localhost:3000/api/admin/reset
 
 ## Test guardrails and concurrency yourself
 
-Automated tests (guardrails, double refund, double approve, trust policy, agent loop with a stubbed LLM, provider fallback on 429/malformed/timeout with duplicate-proposal protection):
+Automated tests (guardrails, double refund, double approve, trust policy, agent loop with a stubbed LLM, provider fallback and model rotation on 404/429/malformed/timeout with duplicate-proposal protection):
 
 ```bash
 npm test
@@ -94,7 +94,7 @@ Unsafe actions to try from the UI preset buttons: cancel shipped order 1045, ref
 
 1. Create a Neon PostgreSQL database and copy its connection string.
 2. Import this repository into Vercel.
-3. Set environment variables in Vercel: `DATABASE_URL` (Neon string), `LLM_API_KEY` (Mistral), optionally `LLM_BASE_URL` and `LLM_MODEL` to override the Mistral defaults, `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_API_KEY` and `LLM_FALLBACK_MODEL` for a second provider so a primary rate limit or outage does not break reviewer testing, and `ALLOW_DEMO_RESET=true` only if public demo reset is wanted for reviewer reruns.
+3. Set environment variables in Vercel: `DATABASE_URL` (Neon string), `LLM_API_KEY` (OpenRouter; defaults already set base URL and model rotation, override `LLM_BASE_URL`/`LLM_MODEL` only to change provider), `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_API_KEY` and `LLM_FALLBACK_MODEL` for a second provider so a primary rate limit or outage does not break reviewer testing, and `ALLOW_DEMO_RESET=true` only if public demo reset is wanted for reviewer reruns.
 4. Deploy. Schema and seed data are created automatically on first request, under an advisory lock so concurrent cold starts cannot race.
 5. Open the live URL, run the preset cases, run both concurrency checks above against the live URL, and only then share it. Do not reset after creating review evidence.
 

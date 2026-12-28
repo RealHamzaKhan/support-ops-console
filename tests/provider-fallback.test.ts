@@ -45,17 +45,26 @@ async function refundCount(orderId: number) {
 }
 
 describe("provider resolution", () => {
-  it("defaults to Mistral and fallback inherits primary base/model when only key set", () => {
+  it("defaults to OpenRouter model rotation and fallback inherits when only key set", () => {
     const saved = { ...process.env };
     delete process.env.LLM_API_KEY; delete process.env.LLM_BASE_URL; delete process.env.LLM_MODEL;
     delete process.env.LLM_FALLBACK_API_KEY; delete process.env.LLM_FALLBACK_BASE_URL; delete process.env.LLM_FALLBACK_MODEL;
     try {
-      expect(LLM_DEFAULTS.baseUrl).toBe("https://api.mistral.ai/v1");
-      expect(LLM_DEFAULTS.model).toBe("mistral-small-latest");
+      expect(LLM_DEFAULTS.baseUrl).toBe("https://openrouter.ai/api/v1");
+      expect(LLM_DEFAULTS.model).toBe(
+        "openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free");
       const providers = resolveProviders({ apiKey: "k1", fallback: { apiKey: "k2" } });
       expect(providers).toHaveLength(2);
-      expect(providers[0]).toMatchObject({ label: "primary", baseUrl: "https://api.mistral.ai/v1", model: "mistral-small-latest" });
-      expect(providers[1]).toMatchObject({ label: "fallback", baseUrl: "https://api.mistral.ai/v1", model: "mistral-small-latest", apiKey: "k2" });
+      expect(providers[0]).toMatchObject({ label: "primary", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free" });
+      expect(providers[0].models).toHaveLength(4);
+      expect(providers[1]).toMatchObject({ label: "fallback", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", apiKey: "k2" });
+      // Fallback rotation is capped at 2 models even when inheriting.
+      expect(providers[1].models).toEqual(["openrouter/free", "nvidia/nemotron-3-ultra-550b-a55b:free"]);
+      // Comma lists are trimmed, deduped and capped (4 primary / 2 fallback).
+      const capped = resolveProviders({ apiKey: "k1", model: " a, b ,a,c,d,e ",
+        fallback: { apiKey: "k2", model: "x,y,z" } });
+      expect(capped[0].models).toEqual(["a", "b", "c", "d"]);
+      expect(capped[1].models).toEqual(["x", "y"]);
       // Exact duplicate fallback is dropped; fallback null disables env fallback.
       expect(resolveProviders({ apiKey: "k1", fallback: { apiKey: "k1" } })).toHaveLength(1);
       process.env.LLM_FALLBACK_API_KEY = "env-fallback";
@@ -170,5 +179,134 @@ describe("provider fallback", () => {
     expect(detail.runs[0].provider).toBe("primary+fallback");
     expect(detail.audit_events.some((e: any) =>
       e.event_type === "llm_provider_fallback" && e.detail.reason === "timeout")).toBe(true);
+  });
+});
+
+describe("model rotation", () => {
+  // Stub keyed by base URL + model from the request body. Records every
+  // attempt as "label:model" using the test base URLs.
+  function modelStub(queues: Record<string, Step[]>, attempts: string[] = []) {
+    const state: Record<string, Step[]> = {};
+    for (const [k, v] of Object.entries(queues)) state[k] = [...v];
+    return async (url: string, init: any) => {
+      const base = String(url).replace(/\/chat\/completions$/, "");
+      const model = JSON.parse(init.body).model;
+      attempts.push(`${base === PRIMARY ? "primary" : "fallback"}:${model}`);
+      const queue = state[`${base}|${model}`];
+      if (!queue) throw new Error(`unexpected attempt ${base} ${model}`);
+      const item = queue.length > 1 ? queue.shift() : queue[0];
+      if (item instanceof Error) throw item;
+      if (item?.__status) return { ok: false, status: item.__status, json: async () => ({}), text: async () => "provider error" } as any;
+      if (item?.__malformed) return { ok: true, status: 200, json: async () => ({ nope: true }), text: async () => "" } as any;
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: item }] }), text: async () => "" } as any;
+    };
+  }
+  const ROT_OPTS = {
+    apiKey: "primary-key", baseUrl: PRIMARY, model: "model-a,model-b,model-c",
+    fallback: { apiKey: "fallback-key", baseUrl: FALLBACK, model: "fb-a,fb-b" },
+  };
+
+  it("404 on first model rotates to next model on same provider", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({
+      [`${PRIMARY}|model-a`]: [{ __status: 404 }],
+      [`${PRIMARY}|model-b`]: [
+        toolMsg("b1", "get_order", { order_id: 1043 }),
+        toolMsg("b2", "propose_refund", { order_id: 1043, amount_cents: 8999, reason: "damaged item" }),
+        finalMsg("Proposed refund escalated to a human reviewer.")],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Refund order 1043, it arrived damaged." },
+      { ...ROT_OPTS, fetchFn: fetchFn as any });
+    expect(detail.action.type).toBe("refund");
+    expect(detail.action.status).toBe("pending_approval");
+    expect(detail.runs[0].provider).toBe("primary");
+    expect(detail.runs[0].model).toBe("model-b");
+    expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["model-b", "model-b"]);
+    // Each step starts rotation from model-a again, then model-b serves.
+    expect(attempts).toEqual([
+      "primary:model-a", "primary:model-b",
+      "primary:model-a", "primary:model-b",
+      "primary:model-a", "primary:model-b"]);
+    const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
+    expect(events).toHaveLength(3);
+    expect(events[0].detail).toMatchObject({ from: "primary", from_model: "model-a", to: "primary", to_model: "model-b", reason: "http_404" });
+  });
+
+  it("429 rotates through primary models then fallback models", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({
+      [`${PRIMARY}|model-a`]: [{ __status: 429 }],
+      [`${PRIMARY}|model-b`]: [{ __status: 429 }],
+      [`${PRIMARY}|model-c`]: [{ __status: 503 }],
+      [`${FALLBACK}|fb-a`]: [{ __status: 404 }],
+      [`${FALLBACK}|fb-b`]: [
+        toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
+        finalMsg("Escalated.")],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Something is wrong with order 1043." },
+      { ...ROT_OPTS, fetchFn: fetchFn as any });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].status).toBe("completed");
+    expect(detail.runs[0].provider).toBe("fallback");
+    expect(detail.tool_calls[0].model).toBe("fb-b");
+    expect(attempts.slice(0, 5)).toEqual([
+      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+  });
+
+  it("401 skips remaining models on same key, tries next provider only", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({
+      [`${PRIMARY}|model-a`]: [{ __status: 401 }],
+      [`${FALLBACK}|fb-a`]: [
+        toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
+        finalMsg("Escalated.")],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Something is wrong with order 1043." },
+      { ...ROT_OPTS, fetchFn: fetchFn as any });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].provider).toBe("fallback");
+    // model-b/model-c never attempted with the bad primary key.
+    expect(attempts).toEqual(["primary:model-a", "fallback:fb-a", "primary:model-a", "fallback:fb-a"]);
+    const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
+    expect(events[0].detail).toMatchObject({ from_model: "model-a", to: "fallback", to_model: "fb-a", reason: "http_401" });
+  });
+
+  it("all models fail: escalation, zero refunds, every attempt in error", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({
+      [`${PRIMARY}|model-a`]: [{ __status: 404 }],
+      [`${PRIMARY}|model-b`]: [{ __status: 429 }],
+      [`${PRIMARY}|model-c`]: [{ __malformed: true }],
+      [`${FALLBACK}|fb-a`]: [{ __status: 500 }],
+      [`${FALLBACK}|fb-b`]: [{ __status: 404 }],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
+      { ...ROT_OPTS, fetchFn: fetchFn as any });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.action.status).toBe("pending_approval");
+    expect(detail.request.status).toBe("escalated");
+    expect(detail.runs[0].status).toBe("failed");
+    expect(attempts).toEqual([
+      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+    for (const part of ["primary model-a: HTTP 404", "primary model-b: HTTP 429",
+                        "fallback fb-a: HTTP 500", "fallback fb-b: HTTP 404"]) {
+      expect(detail.runs[0].error).toContain(part);
+    }
+    expect(await refundCount(1041)).toBe(0);
+  });
+
+  it("single model list behaves as before: one attempt, no rotation", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({ [`${PRIMARY}|only-model`]: [{ __status: 404 }] }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1043 damaged, refund." },
+      { apiKey: "primary-key", baseUrl: PRIMARY, model: "only-model", fallback: null, fetchFn: fetchFn as any });
+    expect(attempts).toEqual(["primary:only-model"]);
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].error).toContain("primary only-model: HTTP 404");
   });
 });
