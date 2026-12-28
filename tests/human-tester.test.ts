@@ -47,6 +47,8 @@ describe("human tester regressions", () => {
     expect(page).toContain("firstSyncDone");
     expect(page).toContain("selectedRequestId");
     expect(page).toContain("No human review required (auto-executed)");
+    expect(page).toContain("Demo seeded customers only. In the real product, customer identity comes from the logged-in session, not a name typed in the message.");
+    expect(page).toContain('aria-describedby="customer-demo-note"');
   });
 
   it("transient UI: toast cleared on new action, controls locked while busy", () => {

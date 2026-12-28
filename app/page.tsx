@@ -516,10 +516,11 @@ export default function Home() {
           </div>
           <form onSubmit={submit}>
             <label htmlFor="customer">Customer</label>
-            <select id="customer" disabled={resetBusy} ref={customerSelectRef} value={customerId} onChange={(e) => setCustomerId(Number(e.target.value))}>
+            <select id="customer" aria-describedby="customer-demo-note" disabled={resetBusy} ref={customerSelectRef} value={customerId} onChange={(e) => setCustomerId(Number(e.target.value))}>
               {customers.length === 0 && <option value={1}>Loading customers...</option>}
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name} (trust {c.trust.score}, {c.total_orders} {c.total_orders === 1 ? "order" : "orders"}, {c.past_refund_count} past {c.past_refund_count === 1 ? "refund" : "refunds"} incl. cancellation refunds)</option>)}
             </select>
+            <p className="meta" id="customer-demo-note">Demo seeded customers only. In the real product, customer identity comes from the logged-in session, not a name typed in the message.</p>
             <label htmlFor="message">Customer message</label>
             <textarea id="message" disabled={resetBusy} rows={3} value={message} maxLength={2000}
               onChange={(e) => setMessage(e.target.value)} required />
