@@ -425,6 +425,7 @@ export default function Home() {
                 <ol className="trace">
                   {detail.tool_calls.map((t: any) => (
                     <li key={t.id}><strong>Step {t.step}: {t.tool_name}</strong>
+                      {t.provider ? <span className="meta"> via {t.provider} provider{t.model ? ` (${t.model})` : ""}</span> : null}
                       <details>
                         <summary>Arguments and result</summary>
                         <code>args {JSON.stringify(t.args, null, 2)}</code><br />

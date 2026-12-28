@@ -56,7 +56,7 @@ export async function POST(req: Request) {
     }
     if (!llmConfigured()) {
       return jsonError(503, "llm_not_configured",
-        "LLM_API_KEY is not set on the server. The agent cannot run. Set LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) and retry. No fake agent result was created.");
+        "No LLM provider key is set on the server. The agent cannot run. Set LLM_API_KEY (Mistral by default, optionally LLM_BASE_URL and LLM_MODEL, plus LLM_FALLBACK_* for a second provider) and retry. No fake agent result was created.");
     }
     const db = await getDb();
     const detail = await createRequestAndRunAgent(db, { customerId, message });

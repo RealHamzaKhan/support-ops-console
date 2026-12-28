@@ -14,16 +14,19 @@ Open http://localhost:3000. Requires Node.js 20 or newer. `npm ci` also works fo
 
 With no `DATABASE_URL`, the app uses PGlite (PostgreSQL in WASM) persisted under `.data/`, with schema and seed data created automatically. This fallback is for local runs and tests only. Production must set `DATABASE_URL` to a real PostgreSQL database (for example Neon), because serverless filesystems are not durable.
 
-The agent needs an OpenAI-compatible LLM key. Without `LLM_API_KEY`, `POST /api/requests` returns a clear 503 `llm_not_configured` error. The app never fakes an agent result.
+The agent needs an OpenAI-compatible LLM key. The default provider is Mistral (`mistral-small-latest`), chosen for reviewer reliability: native tool calling, a generous free token allowance, and a stable hosted API, so repeated reviewer runs do not depend on a small daily quota. The Mistral free tier is rate limited to about 1 request per second, so an optional fallback provider (`LLM_FALLBACK_*`) is supported: if a primary call fails with HTTP 429, 5xx, an auth error, a timeout, or a malformed response, that step is retried once on the fallback before any tool from the step runs, so a retry cannot duplicate a proposal. Each run and tool call records which provider and model served it. Without any provider key, `POST /api/requests` returns a clear 503 `llm_not_configured` error. The app never fakes an agent result.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | unset (local PGlite) | PostgreSQL connection string, for example Neon |
-| `LLM_BASE_URL` | `https://api.groq.com/openai/v1` | OpenAI-compatible API base URL |
-| `LLM_API_KEY` | required for agent | Provider API key |
-| `LLM_MODEL` | `llama-3.3-70b-versatile` | Model with tool-calling support |
+| `LLM_BASE_URL` | `https://api.mistral.ai/v1` | Primary OpenAI-compatible API base URL (Mistral) |
+| `LLM_API_KEY` | required for agent | Primary provider API key |
+| `LLM_MODEL` | `mistral-small-latest` | Primary model with tool-calling support |
+| `LLM_FALLBACK_BASE_URL` | primary base URL | Fallback provider base URL, for example Groq or OpenRouter |
+| `LLM_FALLBACK_API_KEY` | unset | Fallback provider API key; setting only this reuses primary base URL and model with a second key |
+| `LLM_FALLBACK_MODEL` | primary model | Fallback model with tool-calling support |
 
 ## Demo data and reset
 
@@ -47,7 +50,7 @@ curl -X POST http://localhost:3000/api/admin/reset
 
 ## Test guardrails and concurrency yourself
 
-Automated tests (guardrails, double refund, double approve, trust policy, agent loop with a stubbed LLM):
+Automated tests (guardrails, double refund, double approve, trust policy, agent loop with a stubbed LLM, provider fallback on 429/malformed/timeout with duplicate-proposal protection):
 
 ```bash
 npm test
@@ -91,7 +94,7 @@ Unsafe actions to try from the UI preset buttons: cancel shipped order 1045, ref
 
 1. Create a Neon PostgreSQL database and copy its connection string.
 2. Import this repository into Vercel.
-3. Set environment variables in Vercel: `DATABASE_URL` (Neon string), `LLM_API_KEY`, and optionally `LLM_BASE_URL`, `LLM_MODEL`, and `ALLOW_DEMO_RESET=true` only if public demo reset is wanted for reviewer reruns.
+3. Set environment variables in Vercel: `DATABASE_URL` (Neon string), `LLM_API_KEY` (Mistral), optionally `LLM_BASE_URL` and `LLM_MODEL` to override the Mistral defaults, `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_API_KEY` and `LLM_FALLBACK_MODEL` for a second provider so a primary rate limit or outage does not break reviewer testing, and `ALLOW_DEMO_RESET=true` only if public demo reset is wanted for reviewer reruns.
 4. Deploy. Schema and seed data are created automatically on first request, under an advisory lock so concurrent cold starts cannot race.
 5. Open the live URL, run the preset cases, run both concurrency checks above against the live URL, and only then share it. Do not reset after creating review evidence.
 

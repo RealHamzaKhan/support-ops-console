@@ -8,11 +8,148 @@ import { audit } from "./db";
 import { computeTrustScore } from "./trust";
 import { proposeAction } from "./policy";
 
+// Primary provider defaults to Mistral: OpenAI-compatible chat completions
+// with tool calling and a generous free token allowance, which suits a
+// public demo that reviewers may run repeatedly. The free tier is rate
+// limited (about 1 request per second), so an optional second provider can
+// be configured with LLM_FALLBACK_* env vars. If a provider call fails
+// before any tool from that step has run, that one step is retried once on
+// the fallback. Tools are only executed after a provider response is
+// received, so a retry can never re-run a tool or duplicate a proposal;
+// the one-action-per-request unique constraint is the second barrier.
 export const LLM_DEFAULTS = {
-  baseUrl: process.env.LLM_BASE_URL || "https://api.groq.com/openai/v1",
-  model: process.env.LLM_MODEL || "llama-3.3-70b-versatile",
+  baseUrl: "https://api.mistral.ai/v1",
+  model: "mistral-small-latest",
 };
-export function llmConfigured() { return Boolean(process.env.LLM_API_KEY); }
+export function llmConfigured() {
+  return Boolean(process.env.LLM_API_KEY || process.env.LLM_FALLBACK_API_KEY);
+}
+
+export interface LlmProviderConfig {
+  label: "primary" | "fallback";
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+export interface AgentOptions {
+  fetchFn?: typeof fetch;
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+  // Pass null to disable the env-configured fallback (tests). When only a
+  // fallback key is set, base URL and model inherit the primary values,
+  // which covers a second key on the same provider. Set all three
+  // LLM_FALLBACK_* vars to use a different provider.
+  fallback?: { baseUrl?: string; apiKey?: string; model?: string } | null;
+}
+
+export function resolveProviders(opts: AgentOptions = {}): LlmProviderConfig[] {
+  const providers: LlmProviderConfig[] = [];
+  const primaryKey = opts.apiKey ?? process.env.LLM_API_KEY;
+  const primaryBase = opts.baseUrl || process.env.LLM_BASE_URL || LLM_DEFAULTS.baseUrl;
+  const primaryModel = opts.model || process.env.LLM_MODEL || LLM_DEFAULTS.model;
+  if (primaryKey) providers.push({ label: "primary", baseUrl: primaryBase, apiKey: primaryKey, model: primaryModel });
+  if (opts.fallback !== null) {
+    const fallbackKey = opts.fallback?.apiKey ?? process.env.LLM_FALLBACK_API_KEY;
+    if (fallbackKey) {
+      const fallback: LlmProviderConfig = {
+        label: "fallback",
+        baseUrl: opts.fallback?.baseUrl || process.env.LLM_FALLBACK_BASE_URL || primaryBase,
+        apiKey: fallbackKey,
+        model: opts.fallback?.model || process.env.LLM_FALLBACK_MODEL || primaryModel,
+      };
+      const duplicate = providers.some((p) =>
+        p.baseUrl === fallback.baseUrl && p.apiKey === fallback.apiKey && p.model === fallback.model);
+      if (!duplicate) providers.push(fallback);
+    }
+  }
+  return providers;
+}
+
+class ProviderError extends Error {
+  category: string;
+  retryable: boolean;
+  constructor(category: string, message: string, retryable: boolean) {
+    super(message); this.category = category; this.retryable = retryable;
+  }
+}
+
+// Some providers require short alphanumeric tool-call IDs (Mistral expects
+// 9 characters). History created by one provider is rewritten with
+// deterministic 9-character IDs before every call, so a fallback provider
+// never receives another provider's ID format.
+function normalizeMessages(messages: any[]): any[] {
+  const pending = new Map<string, string[]>();
+  let counter = 0;
+  return messages.map((m) => {
+    if (m?.role === "assistant" && Array.isArray(m.tool_calls)) {
+      const tool_calls = m.tool_calls.map((call: any) => {
+        const newId = `tc${String(++counter).padStart(7, "0")}`;
+        const queue = pending.get(String(call.id)) || [];
+        queue.push(newId); pending.set(String(call.id), queue);
+        return { ...call, id: newId };
+      });
+      return { ...m, tool_calls };
+    }
+    if (m?.role === "tool") {
+      const queue = pending.get(String(m.tool_call_id));
+      const newId = queue?.shift();
+      return newId ? { ...m, tool_call_id: newId } : m;
+    }
+    return m;
+  });
+}
+
+async function callLlmStep(
+  fetchFn: typeof fetch,
+  providers: LlmProviderConfig[],
+  messages: any[],
+  onFallback: (info: { from: LlmProviderConfig; to: LlmProviderConfig; category: string }) => Promise<void>,
+): Promise<{ msg: any; provider: LlmProviderConfig }> {
+  const failures: string[] = [];
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i];
+    try {
+      let res: Response;
+      try {
+        res = await fetchFn(`${provider.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${provider.apiKey}` },
+          body: JSON.stringify({ model: provider.model, messages: normalizeMessages(messages), tools: TOOLS, tool_choice: "auto", parallel_tool_calls: false, temperature: 0 }),
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch (e: any) {
+        const timeout = e?.name === "TimeoutError" || e?.name === "AbortError";
+        throw new ProviderError(timeout ? "timeout" : "network",
+          timeout ? "timed out after 15s" : "network error", true);
+      }
+      if (!res.ok) {
+        // Consume the body but never persist or surface provider text.
+        try { await res.text(); } catch { /* ignore */ }
+        const retryable = res.status === 429 || res.status >= 500 || res.status === 401 || res.status === 403;
+        throw new ProviderError(`http_${res.status}`, `HTTP ${res.status}`, retryable);
+      }
+      let data: any;
+      try { data = await res.json(); } catch {
+        throw new ProviderError("malformed", "malformed JSON response", true);
+      }
+      const msg = data?.choices?.[0]?.message;
+      if (!msg || typeof msg !== "object" ||
+          (msg.tool_calls !== undefined && !Array.isArray(msg.tool_calls)) ||
+          (!msg.tool_calls?.length && typeof msg.content !== "string")) {
+        throw new ProviderError("malformed", "malformed response with no usable message", true);
+      }
+      return { msg, provider };
+    } catch (e: any) {
+      const err = e instanceof ProviderError ? e : new ProviderError("network", "network error", true);
+      failures.push(`${provider.label} ${provider.model}: ${err.message}`);
+      const next = providers[i + 1];
+      if (!err.retryable || !next) break;
+      await onFallback({ from: provider, to: next, category: err.category });
+    }
+  }
+  throw new Error(`LLM provider failed (${failures.join("; ")}).`);
+}
 
 const SYSTEM_PROMPT = `You are a support agent for an e-commerce store. A wrong refund or cancellation is much worse than escalating to a human.
 Rules:
@@ -87,7 +224,7 @@ async function runTool(db: Db, requestId: number, customerId: number, name: stri
 export interface AgentInput { customerId: number; message: string }
 export async function createRequestAndRunAgent(
   db: Db, input: AgentInput,
-  opts: { fetchFn?: typeof fetch; apiKey?: string; baseUrl?: string; model?: string } = {},
+  opts: AgentOptions = {},
 ) {
   const cust = await db.query("SELECT * FROM customers WHERE id=$1", [input.customerId]);
   if (cust.rows.length === 0) {
@@ -101,8 +238,11 @@ export async function createRequestAndRunAgent(
   );
   const request = reqIns.rows[0];
   await audit(db, request.id, null, "request_created", { customer_id: input.customerId, trust_score: trust.score });
-  const model = opts.model || LLM_DEFAULTS.model;
-  const runIns = await db.query("INSERT INTO agent_runs(request_id,model,status) VALUES ($1,$2,'running') RETURNING *", [request.id, model]);
+  const providers = resolveProviders(opts);
+  const model = providers[0]?.model || LLM_DEFAULTS.model;
+  const runIns = await db.query(
+    "INSERT INTO agent_runs(request_id,model,provider,status) VALUES ($1,$2,$3,'running') RETURNING *",
+    [request.id, model, providers[0]?.label || null]);
   const run = runIns.rows[0];
   const fetchFn = opts.fetchFn || fetch;
   const messages: any[] = [
@@ -110,18 +250,22 @@ export async function createRequestAndRunAgent(
     { role: "user", content: `Requesting customer ID: ${input.customerId}\nCustomer message: ${input.message}` },
   ];
   let finalText = "";
+  const providersUsed: string[] = [];
   try {
+    if (providers.length === 0) throw new Error("LLM provider failed (no provider configured).");
     for (let step = 1; step <= 6; step++) {
-      const res = await fetchFn(`${opts.baseUrl || LLM_DEFAULTS.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.apiKey || process.env.LLM_API_KEY}` },
-        body: JSON.stringify({ model, messages, tools: TOOLS, tool_choice: "auto", parallel_tool_calls: false, temperature: 0 }),
-        signal: AbortSignal.timeout(30000),
+      // One provider call per step, retried once on the fallback only when
+      // the call itself failed. No tool from this step has run yet at that
+      // point, so the retry cannot duplicate a proposal or execution.
+      const { msg, provider } = await callLlmStep(fetchFn, providers, messages, async (info) => {
+        await audit(db, request.id, null, "llm_provider_fallback", {
+          step, from: info.from.label, from_model: info.from.model,
+          to: info.to.label, to_model: info.to.model, reason: info.category,
+        });
       });
-      if (!res.ok) throw new Error(`LLM provider returned ${res.status}: ${(await res.text()).slice(0, 300)}`);
-      const data: any = await res.json();
-      const msg = data.choices?.[0]?.message;
-      if (!msg) throw new Error("LLM provider returned no message.");
+      if (!providersUsed.includes(provider.label)) providersUsed.push(provider.label);
+      await db.query("UPDATE agent_runs SET provider=$2, model=$3 WHERE id=$1",
+        [run.id, providersUsed.join("+"), provider.model]);
       messages.push(msg);
       const toolCalls = msg.tool_calls || [];
       if (toolCalls.length === 0) { finalText = msg.content || ""; break; }
@@ -133,9 +277,9 @@ export async function createRequestAndRunAgent(
         // Persist the tool-call intent BEFORE executing, so the trace shows
         // the attempt even if execution or a later step fails.
         const tcIns = await db.query(
-          "INSERT INTO tool_calls(run_id,request_id,step,tool_name,args,result) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb) RETURNING id",
+          "INSERT INTO tool_calls(run_id,request_id,step,tool_name,args,result,provider,model) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8) RETURNING id",
           [run.id, request.id, step, toolName, JSON.stringify(argsValid ? args : { unparseable_arguments: String(call.function?.arguments || "").slice(0, 500) }),
-           JSON.stringify({ status: "running" })],
+           JSON.stringify({ status: "running" }), provider.label, provider.model],
         );
         let result: unknown;
         if (!argsValid) {

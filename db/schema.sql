@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   id SERIAL PRIMARY KEY,
   request_id INTEGER NOT NULL REFERENCES support_requests(id),
   model TEXT NOT NULL,
+  provider TEXT,
   status TEXT NOT NULL DEFAULT 'running',
   final_text TEXT,
   error TEXT,
@@ -49,8 +50,16 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   tool_name TEXT NOT NULL,
   args JSONB NOT NULL DEFAULT '{}'::jsonb,
   result JSONB NOT NULL DEFAULT '{}'::jsonb,
+  provider TEXT,
+  model TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Migration for databases created before provider tracing existed.
+-- provider records primary, fallback, or primary+fallback per run, and
+-- the exact provider/model that produced each tool call.
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS provider TEXT;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS provider TEXT;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model TEXT;
 CREATE TABLE IF NOT EXISTS actions (
   id SERIAL PRIMARY KEY,
   request_id INTEGER NOT NULL UNIQUE REFERENCES support_requests(id),
