@@ -11,5 +11,5 @@ export function handleError(e: any) {
   }
   if (e?.code === "customer_not_found") return jsonError(404, e.code, e.message);
   console.error(e);
-  return jsonError(500, "internal_error", String(e?.message || e));
+  return jsonError(500, "internal_error", "Internal server error. The case state was not changed by this response; refresh to see current state.");
 }

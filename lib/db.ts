@@ -1,9 +1,11 @@
 // Database access layer.
 // Production: real PostgreSQL via DATABASE_URL (Neon), driver `pg`.
 // Local zero-setup fallback: PGlite (PostgreSQL compiled to WASM) persisted
-// under .data/, used only when DATABASE_URL is absent. The same SQL,
+// under .data/, used only when DATABASE_URL is absent outside production.
+// The same SQL,
 // transactions, row locks and unique indexes run on both.
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { SCHEMA_SQL } from "./schema";
 import { seedIfEmpty } from "./seed";
 
@@ -21,15 +23,18 @@ async function createDb(): Promise<Db> {
   let db: Db;
   if (url) {
     const { Pool } = await import("pg");
-    const pool = new Pool({ connectionString: url, max: 5 });
-    const wrap = (client: any): Db => ({
+    const pool = new Pool({ connectionString: url, max: 5, statement_timeout: 15000, lock_timeout: 5000 } as any);
+    const wrap = (client: any, inTransaction: boolean): Db => ({
       query: async (sql, params) => client.query(sql, params),
       exec: async (sql) => { await client.query(sql); },
       transaction: async (fn) => {
+        // Nested call: reuse the same client so it stays atomic instead of
+        // grabbing a second pool connection.
+        if (inTransaction) return fn(wrap(client, true));
         const c = await pool.connect();
         try {
           await c.query("BEGIN");
-          const out = await fn(wrap(c));
+          const out = await fn(wrap(c, true));
           await c.query("COMMIT");
           return out;
         } catch (e) {
@@ -38,51 +43,72 @@ async function createDb(): Promise<Db> {
         } finally { c.release(); }
       },
     });
-    db = wrap(pool);
+    db = wrap(pool, false);
   } else {
+    if (process.env.NODE_ENV === "production") {
+      // Never silently fall back to a per-instance local database in
+      // production: two instances would hold split state and could each
+      // refund the same order. Fail loudly instead.
+      throw new Error("DATABASE_URL is required in production. Refusing to use the local PGlite fallback.");
+    }
     const { PGlite } = await import("@electric-sql/pglite");
     const inMemory = process.env.PGLITE_MEMORY === "1";
     const dataDir = process.env.PGLITE_DATA_DIR || path.join(process.cwd(), ".data", "pglite");
     if (!inMemory) { const fs = await import("node:fs"); fs.mkdirSync(dataDir, { recursive: true }); }
     const pg = inMemory ? new PGlite() : new PGlite(dataDir);
     await pg.waitReady;
-    // PGlite is a single connection. Serialize top-level transactions with a
-    // simple queue so concurrent callers cannot interleave BEGIN/COMMIT.
-    // Atomic UPDATEs and unique indexes still decide the winner.
+    // PGlite is a single connection. Serialize ALL operations through one
+    // queue so a plain query from a concurrent request cannot leak into an
+    // open transaction, see uncommitted state, or be rolled back with it.
+    // Calls from inside a transaction run directly (AsyncLocalStorage) so
+    // they do not queue behind themselves.
+    const inTx = new AsyncLocalStorage<boolean>();
     let queue: Promise<unknown> = Promise.resolve();
+    const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+      if (inTx.getStore()) return fn();
+      const run = queue.then(fn);
+      queue = run.catch(() => {});
+      return run;
+    };
     const base: Db = {
-      query: async (sql, params) => {
+      query: (sql, params) => enqueue(async () => {
         const r: any = await pg.query(sql, params as any[]);
         return { rows: r.rows };
-      },
-      exec: async (sql) => { await pg.exec(sql); },
-      transaction: (fn) => {
-        const run = queue.then(async () => {
-          await pg.query("BEGIN");
-          try {
-            const out = await fn(base);
-            await pg.query("COMMIT");
-            return out;
-          } catch (e) {
-            await pg.query("ROLLBACK").catch(() => {});
-            throw e;
-          }
-        });
-        queue = run.catch(() => {});
-        return run;
-      },
+      }),
+      exec: (sql) => enqueue(async () => { await pg.exec(sql); }),
+      transaction: (fn) => enqueue(() => inTx.run(true, async () => {
+        await pg.query("BEGIN");
+        try {
+          const out = await fn(base);
+          await pg.query("COMMIT");
+          return out;
+        } catch (e) {
+          await pg.query("ROLLBACK").catch(() => {});
+          throw e;
+        }
+      })),
     };
     db = base;
   }
-  // Schema is idempotent. exec-style multi-statement works on both drivers
-  // when sent without parameters.
-  await db.exec(SCHEMA_SQL);
-  await seedIfEmpty(db);
+  // Schema plus seed under an advisory lock, so concurrent serverless cold
+  // starts cannot race CREATE TABLE / CREATE INDEX against each other.
+  await db.transaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(727272)");
+    await tx.exec(SCHEMA_SQL);
+    await seedIfEmpty(tx);
+  });
   return db;
 }
 
 export function getDb(): Promise<Db> {
-  if (!dbPromise) dbPromise = createDb();
+  if (!dbPromise) {
+    dbPromise = createDb().catch((e) => {
+      // Do not cache a rejected promise forever: one transient cold-start
+      // failure must not brick the instance until restart.
+      dbPromise = null;
+      throw e;
+    });
+  }
   return dbPromise;
 }
 

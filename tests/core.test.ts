@@ -5,14 +5,14 @@ import { getDb, type Db } from "../lib/db";
 import { resetDemoData } from "../lib/seed";
 import { computeTrustScore } from "../lib/trust";
 import { proposeAction } from "../lib/policy";
-import { approveAction, GuardrailError } from "../lib/guardrails";
-import { createRequestAndRunAgent } from "../lib/agent";
+import { approveAction, rejectAction, GuardrailError } from "../lib/guardrails";
+import { createRequestAndRunAgent, getRequestDetail } from "../lib/agent";
 
 let db: Db;
 beforeAll(async () => { db = await getDb(); });
 beforeEach(async () => { await resetDemoData(db); });
 
-async function makeRequest(customerId = 1, message = "test") {
+async function makeRequest(customerId = 1, message = "My item arrived damaged. I want a refund.") {
   const c = (await db.query("SELECT * FROM customers WHERE id=$1", [customerId])).rows[0];
   const trust = computeTrustScore(c);
   const r = await db.query(
@@ -104,7 +104,7 @@ describe("guardrails refuse unsafe actions at approval", () => {
 
 describe("concurrency", () => {
   it("two simultaneous auto-refund requests create exactly one refund", async () => {
-    const [a, b] = await Promise.all([makeRequest(1, "refund A"), makeRequest(1, "refund B")]);
+    const [a, b] = await Promise.all([makeRequest(1, "Order 1041 arrived damaged, refund A"), makeRequest(1, "Order 1041 arrived damaged, refund B")]);
     const results: any[] = await Promise.all([
       proposeAction(db, { requestId: a, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" }),
       proposeAction(db, { requestId: b, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" }),
@@ -164,5 +164,142 @@ describe("agent loop with stubbed LLM", () => {
       { customerId: 1, message: "Refund order 99999" }, { fetchFn: stubFetch as any, apiKey: "test-key" });
     expect(detail.action.type).toBe("escalation");
     expect(detail.action.status).toBe("pending_approval");
+  });
+});
+
+describe("hardening regressions", () => {
+  it("invalid proposal amounts and IDs never create an action", async () => {
+    const id = await makeRequest(1);
+    for (const bad of [0, -500, 18.5, Number.NaN]) {
+      const out: any = await proposeAction(db, { requestId: id, customerId: 1, type: "refund", orderId: 1041, amountCents: bad, reason: "damaged" });
+      expect(out.ok).toBe(false);
+      expect(out.error).toBe("invalid_proposal");
+    }
+    const actions = (await db.query("SELECT count(*)::int AS n FROM actions WHERE request_id=$1", [id])).rows[0].n;
+    expect(actions).toBe(0);
+  });
+  it("partial refund escalates even for trusted customer", async () => {
+    const id = await makeRequest(1);
+    const out: any = await proposeAction(db, { requestId: id, customerId: 1, type: "refund", orderId: 1043, amountCents: 2500, reason: "damaged item" });
+    expect(out.outcome).toBe("escalated");
+    expect(out.policy_reasons.join(" ")).toContain("Partial refund");
+    expect(await refundCount(1043)).toBe(0);
+  });
+  it("auto-refund needs delivered order and clear customer wording", async () => {
+    const shipped = await makeRequest(1, "My jacket arrived damaged. Refund order 1045.");
+    const out1: any = await proposeAction(db, { requestId: shipped, customerId: 1, type: "refund", orderId: 1045, amountCents: 2500, reason: "damaged item" });
+    expect(out1.outcome).toBe("escalated");
+    const vague = await makeRequest(1, "Changed my mind, refund order 1041 please.");
+    const out2: any = await proposeAction(db, { requestId: vague, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
+    expect(out2.outcome).toBe("escalated");
+    expect(out2.policy_reasons.join(" ")).toContain("Customer message does not clearly state");
+    const negated = await makeRequest(1, "It is not damaged, I just changed my mind. Refund order 1041.");
+    const out3: any = await proposeAction(db, { requestId: negated, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
+    expect(out3.outcome).toBe("escalated");
+    expect(await refundCount(1041)).toBe(0);
+  });
+  it("executed refund updates trust facts and blocks the next auto-refund", async () => {
+    const first = await makeRequest(1);
+    const out1: any = await proposeAction(db, { requestId: first, customerId: 1, type: "refund", orderId: 1041, amountCents: 1800, reason: "damaged item" });
+    expect(out1.outcome).toBe("auto_executed");
+    const cust = (await db.query("SELECT past_refund_count, last_refund_at FROM customers WHERE id=1")).rows[0];
+    expect(cust.past_refund_count).toBe(2);
+    expect(cust.last_refund_at).not.toBeNull();
+    // Second small order for same trusted customer now hits recent-refund block.
+    await db.query("INSERT INTO orders(id,customer_id,status,item_name,total_cents,paid_cents) VALUES (1047,1,'delivered','Plant pot',1200,1200)");
+    const second = await makeRequest(1, "Plant pot arrived damaged. Refund order 1047.");
+    const out2: any = await proposeAction(db, { requestId: second, customerId: 1, type: "refund", orderId: 1047, amountCents: 1200, reason: "damaged item" });
+    expect(out2.outcome).toBe("escalated");
+    expect(out2.policy_reasons.join(" ")).toContain("recent refund blocks");
+  });
+  it("refund after replacement is refused as double remedy", async () => {
+    const first = await makeRequest(1, "Order 1043 arrived damaged, send a replacement.");
+    const repl: any = await proposeAction(db, { requestId: first, customerId: 1, type: "replacement", orderId: 1043, reason: "damaged item" });
+    expect(repl.outcome).toBe("escalated");
+    await approveAction(db, repl.action_id, "Rev");
+    const second = await makeRequest(1);
+    const refund: any = await proposeAction(db, { requestId: second, customerId: 1, type: "refund", orderId: 1043, amountCents: 8999, reason: "damaged item" });
+    await expect(approveAction(db, refund.action_id, "Rev")).rejects.toMatchObject({ code: "already_replaced" });
+    expect(await refundCount(1043)).toBe(0);
+  });
+  it("approve vs reject race: exactly one decision wins", async () => {
+    const id = await makeRequest(1);
+    const out: any = await proposeAction(db, { requestId: id, customerId: 1, type: "refund", orderId: 1043, amountCents: 8999, reason: "damaged" });
+    const settled = await Promise.allSettled([
+      approveAction(db, out.action_id, "Reviewer A"),
+      rejectAction(db, out.action_id, "Reviewer B", "not convinced"),
+    ]);
+    expect(settled.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    expect(settled.filter((x) => x.status === "rejected")).toHaveLength(1);
+    expect(await refundCount(1043)).toBeLessThanOrEqual(1);
+  });
+  it("auto_pending actions are not human-approvable", async () => {
+    const id = await makeRequest(1);
+    const ins = await db.query(
+      `INSERT INTO actions(request_id,type,order_id,amount_cents,reason,status,policy_decision,policy_reasons,priority)
+       VALUES ($1,'refund',1041,1800,'damaged','auto_pending','auto','[]'::jsonb,'normal') RETURNING id`, [id]);
+    await expect(approveAction(db, ins.rows[0].id, "Rev")).rejects.toMatchObject({ code: "already_decided" });
+    expect(await refundCount(1041)).toBe(0);
+  });
+  it("wrong-customer order is redacted in request detail", async () => {
+    const id = await makeRequest(3, "I want a refund for order 1043. It is damaged.");
+    const out: any = await proposeAction(db, { requestId: id, customerId: 3, type: "refund", orderId: 1043, amountCents: 8999, reason: "damaged" });
+    expect(out.outcome).toBe("escalated");
+    const detail: any = await getRequestDetail(db, id);
+    expect(detail.order.redacted).toBe(true);
+    expect(detail.order.item_name).toBeUndefined();
+    expect(detail.order.paid_cents).toBeUndefined();
+  });
+  it("exact auto thresholds: $25.00 full refund for trust 80 customer", async () => {
+    await db.query("INSERT INTO orders(id,customer_id,status,item_name,total_cents,paid_cents) VALUES (1048,1,'delivered','Notebook',2500,2500)");
+    const id = await makeRequest(1, "Notebook arrived damaged. Refund order 1048.");
+    const out: any = await proposeAction(db, { requestId: id, customerId: 1, type: "refund", orderId: 1048, amountCents: 2500, reason: "damaged item" });
+    expect(out.outcome).toBe("auto_executed");
+  });
+});
+
+describe("agent failure handling", () => {
+  const stub = (messages: any[]) => {
+    let call = 0;
+    return async () => {
+      const message = messages[Math.min(call++, messages.length - 1)];
+      if (message instanceof Error) throw message;
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message }] }), text: async () => "" } as any;
+    };
+  };
+  it("LLM failure after auto-execution preserves the true outcome", async () => {
+    const fetchFn = stub([
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "propose_refund", arguments: JSON.stringify({ order_id: 1041, amount_cents: 1800, reason: "damaged item" }) } }] },
+      new Error("provider down"),
+    ]);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
+      { fetchFn: fetchFn as any, apiKey: "test-key" });
+    expect(detail.action.status).toBe("auto_executed");
+    expect(detail.request.status).toBe("completed");
+    expect(await refundCount(1041)).toBe(1);
+  });
+  it("LLM failure before any proposal creates a human escalation", async () => {
+    const fetchFn = stub([new Error("provider down")]);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "I want a refund for order 1043. It is damaged." },
+      { fetchFn: fetchFn as any, apiKey: "test-key" });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.action.status).toBe("pending_approval");
+    expect(detail.request.status).toBe("escalated");
+  });
+  it("malformed tool arguments become a tool error, then escalation", async () => {
+    const fetchFn = stub([
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "propose_refund", arguments: JSON.stringify({ order_id: "x", amount_cents: -5, reason: "" }) } }] },
+      { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "escalate", arguments: JSON.stringify({ reason: "invalid proposal", summary: "Could not form a valid proposal.", order_id: 1043 }) } }] },
+      { role: "assistant", content: "Escalated to a human." },
+    ]);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Refund please, order 1043 is damaged." },
+      { fetchFn: fetchFn as any, apiKey: "test-key" });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.action.order_id).toBe(1043);
+    expect(detail.tool_calls[0].result.error).toBe("invalid_arguments");
+    expect(await refundCount(1043)).toBe(0);
   });
 });

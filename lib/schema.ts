@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS actions (
   amount_cents INTEGER CHECK (amount_cents IS NULL OR amount_cents > 0),
   reason TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending_approval'
-    CHECK (status IN ('pending_approval','auto_executed','approved','rejected','failed')),
+    CHECK (status IN ('pending_approval','auto_pending','auto_executed','approved','rejected','failed')),
   policy_decision TEXT NOT NULL DEFAULT 'escalate',
   policy_reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
   priority TEXT NOT NULL DEFAULT 'normal',
@@ -73,6 +73,12 @@ CREATE TABLE IF NOT EXISTS actions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Migration for databases created before the auto_pending status existed.
+-- auto_pending actions are policy-approved and executing; they are never
+-- visible to reviewers as approvable pending cases.
+ALTER TABLE actions DROP CONSTRAINT IF EXISTS actions_status_check;
+ALTER TABLE actions ADD CONSTRAINT actions_status_check
+  CHECK (status IN ('pending_approval','auto_pending','auto_executed','approved','rejected','failed'));
 CREATE TABLE IF NOT EXISTS refunds (
   id SERIAL PRIMARY KEY,
   order_id INTEGER NOT NULL REFERENCES orders(id),
