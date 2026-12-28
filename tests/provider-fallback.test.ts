@@ -55,16 +55,17 @@ describe("provider resolution", () => {
         "openrouter/free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-30b-a3b:free");
       const providers = resolveProviders({ apiKey: "k1", fallback: { apiKey: "k2" } });
       expect(providers).toHaveLength(2);
-      expect(providers[0]).toMatchObject({ label: "primary", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free" });
+      // Fallback configured: tried first, primary is last resort.
+      // Labels stay accurate to env names.
+      expect(providers[0]).toMatchObject({ label: "fallback", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", apiKey: "k2" });
       expect(providers[0].models).toHaveLength(4);
-      expect(providers[1]).toMatchObject({ label: "fallback", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", apiKey: "k2" });
-      // Fallback rotation is capped at 4 models even when inheriting.
+      expect(providers[1]).toMatchObject({ label: "primary", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free" });
       expect(providers[1].models).toHaveLength(4);
       // Comma lists are trimmed, deduped and capped (4 primary / 4 fallback).
       const capped = resolveProviders({ apiKey: "k1", model: " a, b ,a,c,d,e ",
         fallback: { apiKey: "k2", model: "x,y,z,w,v" } });
-      expect(capped[0].models).toEqual(["a", "b", "c", "d"]);
-      expect(capped[1].models).toEqual(["x", "y", "z", "w"]);
+      expect(capped[0].models).toEqual(["x", "y", "z", "w"]);
+      expect(capped[1].models).toEqual(["a", "b", "c", "d"]);
       // Exact duplicate fallback is dropped; fallback null disables env fallback.
       expect(resolveProviders({ apiKey: "k1", fallback: { apiKey: "k1" } })).toHaveLength(1);
       process.env.LLM_FALLBACK_API_KEY = "env-fallback";
@@ -78,7 +79,7 @@ describe("provider resolution", () => {
 });
 
 describe("provider fallback", () => {
-  it("primary 429 then fallback succeeds; trace records provider per tool call", async () => {
+  it("fallback succeeds first, primary never tried; trace records provider per tool call", async () => {
     const calls: string[] = [];
     const fetchFn = routedStub(
       [{ __status: 429 }],
@@ -96,32 +97,31 @@ describe("provider fallback", () => {
     expect(detail.runs[0].model).toBe("fallback-model");
     expect(detail.tool_calls.map((t: any) => t.provider)).toEqual(["fallback", "fallback"]);
     expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["fallback-model", "fallback-model"]);
-    // Every step tried primary first, then fell back exactly once.
+    // Fallback serves both steps; dead primary is never tried.
     // Proposal is terminal, so there is no third summary step.
-    expect(calls).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
+    expect(calls).toEqual([FALLBACK, FALLBACK]);
     const fallbackEvents = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
-    expect(fallbackEvents).toHaveLength(2);
-    expect(fallbackEvents[0].detail.reason).toBe("http_429");
+    expect(fallbackEvents).toHaveLength(0);
   });
 
-  it("mixed run: primary serves step 1, fallback serves step 2 after 500", async () => {
+  it("mixed run: fallback serves step 1, primary serves step 2 after fallback 500 and second pass", async () => {
     const fetchFn = routedStub(
-      [toolMsg("p1", "get_order", { order_id: 1043 }), { __status: 500 }, finalMsg("Escalated to a human reviewer.")],
-      [toolMsg("f1", "propose_refund", { order_id: 1043, amount_cents: 8999, reason: "damaged item" })]);
+      [toolMsg("p1", "propose_refund", { order_id: 1043, amount_cents: 8999, reason: "damaged item" })],
+      [toolMsg("f1", "get_order", { order_id: 1043 }), { __status: 500 }, { __status: 500 }]);
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Refund order 1043, damaged." },
       { ...OPTS, fetchFn: fetchFn as any });
     expect(detail.action.status).toBe("pending_approval");
-    expect(detail.runs[0].provider).toBe("primary+fallback");
-    expect(detail.tool_calls.map((t: any) => t.provider)).toEqual(["primary", "fallback"]);
+    expect(detail.runs[0].provider).toBe("fallback+primary");
+    expect(detail.tool_calls.map((t: any) => t.provider)).toEqual(["fallback", "primary"]);
   });
 
-  it("primary malformed response then fallback succeeds", async () => {
+  it("fallback malformed response then primary last resort succeeds", async () => {
     for (const bad of [{ __malformed: true }, { __badJson: true }]) {
       await resetDemoData(db);
-      const fetchFn = routedStub([bad],
-        [toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
-         finalMsg("Escalated.")]);
+      const fetchFn = routedStub(
+        [toolMsg("p1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 })],
+        [bad, bad]);
       const detail: any = await createRequestAndRunAgent(db,
         { customerId: 1, message: "Something is wrong with order 1043." },
         { ...OPTS, fetchFn: fetchFn as any });
@@ -145,7 +145,7 @@ describe("provider fallback", () => {
     expect(detail.runs[0].error).toContain("primary primary-model: HTTP 429");
     expect(detail.runs[0].error).toContain("fallback fallback-model: HTTP 503");
     // 503 is transient, so the fallback model gets one second pass.
-    expect(calls).toEqual([PRIMARY, FALLBACK, FALLBACK]);
+    expect(calls).toEqual([FALLBACK, FALLBACK, PRIMARY]);
     expect(await refundCount(1041)).toBe(0);
   });
 
@@ -164,9 +164,8 @@ describe("provider fallback", () => {
   it("retry after a tool already executed cannot duplicate the proposal or refund", async () => {
     const timeout = new Error("timed out"); timeout.name = "TimeoutError";
     const fetchFn = routedStub(
-      [toolMsg("p1", "propose_refund", { order_id: 1041, amount_cents: 1800, reason: "damaged item" }), timeout],
-      [toolMsg("f1", "propose_refund", { order_id: 1041, amount_cents: 1800, reason: "damaged item" }),
-       finalMsg("Refund already handled.")]);
+      [toolMsg("p1", "propose_refund", { order_id: 1041, amount_cents: 1800, reason: "damaged item" })],
+      [toolMsg("f1", "propose_refund", { order_id: 1041, amount_cents: 1800, reason: "damaged item" }), timeout]);
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
       { ...OPTS, fetchFn: fetchFn as any });
@@ -182,7 +181,7 @@ describe("provider fallback", () => {
     expect(await refundCount(1041)).toBe(1);
     const actions = (await db.query("SELECT count(*)::int AS n FROM actions WHERE request_id=$1", [detail.request.id])).rows[0].n;
     expect(actions).toBe(1);
-    expect(detail.runs[0].provider).toBe("primary");
+    expect(detail.runs[0].provider).toBe("fallback");
     expect(detail.audit_events.some((e: any) => e.event_type === "llm_provider_fallback")).toBe(false);
   });
 });
@@ -214,8 +213,8 @@ describe("model rotation", () => {
   it("404 on first model rotates to next model on same provider", async () => {
     const attempts: string[] = [];
     const fetchFn = modelStub({
-      [`${PRIMARY}|model-a`]: [{ __status: 404 }],
-      [`${PRIMARY}|model-b`]: [
+      [`${FALLBACK}|fb-a`]: [{ __status: 404 }],
+      [`${FALLBACK}|fb-b`]: [
         toolMsg("b1", "get_order", { order_id: 1043 }),
         toolMsg("b2", "propose_refund", { order_id: 1043, amount_cents: 8999, reason: "damaged item" }),
         finalMsg("Proposed refund escalated to a human reviewer.")],
@@ -225,29 +224,29 @@ describe("model rotation", () => {
       { ...ROT_OPTS, fetchFn: fetchFn as any });
     expect(detail.action.type).toBe("refund");
     expect(detail.action.status).toBe("pending_approval");
-    expect(detail.runs[0].provider).toBe("primary");
-    expect(detail.runs[0].model).toBe("model-b");
-    expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["model-b", "model-b"]);
-    // Each step starts rotation from model-a again, then model-b serves.
+    expect(detail.runs[0].provider).toBe("fallback");
+    expect(detail.runs[0].model).toBe("fb-b");
+    expect(detail.tool_calls.map((t: any) => t.model)).toEqual(["fb-b", "fb-b"]);
+    // Each step starts rotation from fb-a again, then fb-b serves.
     // Proposal is terminal: no third LLM call just to phrase a summary.
     expect(attempts).toEqual([
-      "primary:model-a", "primary:model-b",
-      "primary:model-a", "primary:model-b"]);
+      "fallback:fb-a", "fallback:fb-b",
+      "fallback:fb-a", "fallback:fb-b"]);
     expect(detail.runs[0].status).toBe("completed");
     expect(detail.runs[0].final_text).toContain("has NOT executed");
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
     expect(events).toHaveLength(2);
-    expect(events[0].detail).toMatchObject({ from: "primary", from_model: "model-a", to: "primary", to_model: "model-b", reason: "http_404" });
+    expect(events[0].detail).toMatchObject({ from: "fallback", from_model: "fb-a", to: "fallback", to_model: "fb-b", reason: "http_404" });
   });
 
-  it("429 rotates through primary models then fallback models", async () => {
+  it("429 rotates through fallback models, second pass, then primary last resort", async () => {
     const attempts: string[] = [];
     const fetchFn = modelStub({
+      [`${FALLBACK}|fb-a`]: [{ __status: 429 }],
+      [`${FALLBACK}|fb-b`]: [{ __status: 404 }],
       [`${PRIMARY}|model-a`]: [{ __status: 429 }],
       [`${PRIMARY}|model-b`]: [{ __status: 429 }],
-      [`${PRIMARY}|model-c`]: [{ __status: 503 }],
-      [`${FALLBACK}|fb-a`]: [{ __status: 404 }],
-      [`${FALLBACK}|fb-b`]: [
+      [`${PRIMARY}|model-c`]: [
         toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
         finalMsg("Escalated.")],
     }, attempts);
@@ -256,18 +255,16 @@ describe("model rotation", () => {
       { ...ROT_OPTS, fetchFn: fetchFn as any });
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].status).toBe("completed");
-    expect(detail.runs[0].provider).toBe("fallback");
-    expect(detail.tool_calls[0].model).toBe("fb-b");
-    expect(attempts.slice(0, 5)).toEqual([
-      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+    expect(detail.runs[0].provider).toBe("primary");
+    expect(detail.tool_calls[0].model).toBe("model-c");
+    expect(attempts).toEqual([
+      "fallback:fb-a", "fallback:fb-b", "fallback:fb-a",
+      "primary:model-a", "primary:model-b", "primary:model-c"]);
   });
 
   it("410 retired fallback model rotates to next fallback model", async () => {
     const attempts: string[] = [];
     const fetchFn = modelStub({
-      [`${PRIMARY}|model-a`]: [{ __status: 429 }],
-      [`${PRIMARY}|model-b`]: [{ __status: 429 }],
-      [`${PRIMARY}|model-c`]: [{ __status: 429 }],
       [`${FALLBACK}|fb-a`]: [{ __status: 410 }],
       [`${FALLBACK}|fb-b`]: [
         toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
@@ -279,8 +276,7 @@ describe("model rotation", () => {
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].provider).toBe("fallback");
     expect(detail.tool_calls[0].model).toBe("fb-b");
-    expect(attempts.slice(0, 5)).toEqual([
-      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+    expect(attempts).toEqual(["fallback:fb-a", "fallback:fb-b"]);
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
     expect(events.some((e: any) => e.detail.reason === "http_410" && e.detail.to_model === "fb-b")).toBe(true);
   });
@@ -288,8 +284,8 @@ describe("model rotation", () => {
   it("401 skips remaining models on same key, tries next provider only", async () => {
     const attempts: string[] = [];
     const fetchFn = modelStub({
-      [`${PRIMARY}|model-a`]: [{ __status: 401 }],
-      [`${FALLBACK}|fb-a`]: [
+      [`${FALLBACK}|fb-a`]: [{ __status: 401 }],
+      [`${PRIMARY}|model-a`]: [
         toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
         finalMsg("Escalated.")],
     }, attempts);
@@ -297,11 +293,11 @@ describe("model rotation", () => {
       { customerId: 1, message: "Something is wrong with order 1043." },
       { ...ROT_OPTS, fetchFn: fetchFn as any });
     expect(detail.action.type).toBe("escalation");
-    expect(detail.runs[0].provider).toBe("fallback");
-    // model-b/model-c never attempted with the bad primary key.
-    expect(attempts).toEqual(["primary:model-a", "fallback:fb-a"]);
+    expect(detail.runs[0].provider).toBe("primary");
+    // fb-b never attempted with the bad fallback key.
+    expect(attempts).toEqual(["fallback:fb-a", "primary:model-a"]);
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
-    expect(events[0].detail).toMatchObject({ from_model: "model-a", to: "fallback", to_model: "fb-a", reason: "http_401" });
+    expect(events[0].detail).toMatchObject({ from_model: "fb-a", to: "primary", to_model: "model-a", reason: "http_401" });
   });
 
   it("all models fail: escalation, zero refunds, every attempt in error", async () => {
@@ -323,8 +319,8 @@ describe("model rotation", () => {
     // fb-a failed with transient 500, so it gets one second pass.
     // fb-b failed with 404 (no endpoint), so it does not.
     expect(attempts).toEqual([
-      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b",
-      "fallback:fb-a"]);
+      "fallback:fb-a", "fallback:fb-b", "fallback:fb-a",
+      "primary:model-a", "primary:model-b", "primary:model-c"]);
     for (const part of ["primary model-a: HTTP 404", "primary model-b: HTTP 429",
                         "fallback fb-a: HTTP 500", "fallback fb-b: HTTP 404"]) {
       expect(detail.runs[0].error).toContain(part);
@@ -379,7 +375,7 @@ describe("fallback second pass", () => {
       { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
       { ...SECOND_OPTS, fetchFn: fetchFn as any });
     expect(attempts).toEqual([
-      "primary:primary-model", "fallback:lightning", "fallback:nano", "fallback:lightning"]);
+      "fallback:lightning", "fallback:nano", "fallback:lightning"]);
     expect(detail.action.type).toBe("refund");
     expect(detail.action.status).toBe("auto_executed");
     expect(detail.runs[0].status).toBe("completed");
@@ -388,8 +384,8 @@ describe("fallback second pass", () => {
     expect(detail.tool_calls).toHaveLength(1);
     expect(await refundCount(1041)).toBe(1);
     const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
-    expect(events.map((e: any) => e.detail.reason)).toEqual(["http_429", "timeout", "malformed"]);
-    expect(events[2].detail).toMatchObject({ from_model: "nano", to_model: "lightning" });
+    expect(events.map((e: any) => e.detail.reason)).toEqual(["timeout", "malformed"]);
+    expect(events[1].detail).toMatchObject({ from_model: "nano", to_model: "lightning" });
   });
 
   it("malformed on both fallback models, then same model succeeds on second pass", async () => {
@@ -404,7 +400,7 @@ describe("fallback second pass", () => {
       { customerId: 1, message: "Something is wrong with order 1043." },
       { ...SECOND_OPTS, fetchFn: fetchFn as any });
     expect(attempts).toEqual([
-      "primary:primary-model", "fallback:lightning", "fallback:nano", "fallback:lightning"]);
+      "fallback:lightning", "fallback:nano", "fallback:lightning"]);
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].status).toBe("completed");
     expect(detail.tool_calls).toHaveLength(1);
@@ -423,10 +419,10 @@ describe("fallback second pass", () => {
       { customerId: 1, message: "Order 1041 arrived damaged. I want a refund." },
       { ...SECOND_OPTS, fetchFn: fetchFn as any });
     // One second pass over both transiently failed fallback models,
-    // then it stops. No third pass.
+    // then primary last resort. No third pass.
     expect(attempts).toEqual([
-      "primary:primary-model", "fallback:lightning", "fallback:nano",
-      "fallback:lightning", "fallback:nano"]);
+      "fallback:lightning", "fallback:nano",
+      "fallback:lightning", "fallback:nano", "primary:primary-model"]);
     expect(detail.action.type).toBe("escalation");
     expect(detail.action.status).toBe("pending_approval");
     expect(detail.runs[0].status).toBe("failed");
@@ -447,7 +443,7 @@ describe("fallback second pass", () => {
     // Lightning timed out, but nano then proved the fallback key is
     // bad, so the second pass is cancelled entirely.
     expect(attempts).toEqual([
-      "primary:primary-model", "fallback:lightning", "fallback:nano"]);
+      "fallback:lightning", "fallback:nano", "primary:primary-model"]);
     expect(detail.action.type).toBe("escalation");
     expect(detail.runs[0].status).toBe("failed");
     expect(await refundCount(1041)).toBe(0);
@@ -458,15 +454,15 @@ describe("proposal is terminal", () => {
   it("provider failure after a partial-refund proposal cannot fail the run", async () => {
     const calls: string[] = [];
     // Third call would fail on every provider; it must never happen.
-    const fetchFn = routedStub([
+    const fetchFn = routedStub([{ __status: 500 }], [
       toolMsg("p1", "get_order", { order_id: 1043 }),
       toolMsg("p2", "propose_refund", { order_id: 1043, amount_cents: 1000, reason: "partial refund for damaged item" }),
-      { __status: 500 },
-    ], [{ __status: 503 }], calls);
+      { __status: 503 },
+    ], calls);
     const detail: any = await createRequestAndRunAgent(db,
       { customerId: 1, message: "Order 1043 arrived damaged. Refund $10 of it please." },
       { ...OPTS, fetchFn: fetchFn as any });
-    expect(calls).toEqual([PRIMARY, PRIMARY]);
+    expect(calls).toEqual([FALLBACK, FALLBACK]);
     expect(detail.action.type).toBe("refund");
     expect(detail.action.amount_cents).toBe(1000);
     expect(detail.action.status).toBe("pending_approval");

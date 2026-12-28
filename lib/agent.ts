@@ -11,9 +11,13 @@ import { proposeAction } from "./policy";
 // Primary provider defaults to OpenRouter free models. Live finding: a
 // Mistral free-plan key returned HTTP 402 (pay-as-you-go required), and a
 // single OpenRouter free model returned HTTP 404, so LLM_MODEL is a
-// comma-separated rotation list. If a call fails before any tool from
-// that step has run, the step retries with the next model, then the
-// optional fallback provider's models (LLM_FALLBACK_*). Fallback models
+// comma-separated rotation list. Live finding: OpenRouter quota was
+// exhausted while NVIDIA fallback models worked, so when a fallback
+// provider is configured its models are tried FIRST and the primary
+// provider is last resort only. Labels stay accurate to the env names:
+// trace and audit still say fallback for NVIDIA, primary for OpenRouter.
+// If a call fails before any tool from that step has run, the step
+// retries with the next model. Fallback models
 // that fail transiently get one second pass in the same step, because
 // live NVIDIA calls have timed out or returned malformed output and
 // then served normally moments later. Tools execute only after a
@@ -106,7 +110,7 @@ export function resolveProviders(opts: AgentOptions = {}): LlmProviderConfig[] {
       const duplicate = providers.some((p) =>
         p.baseUrl === fallback.baseUrl && p.apiKey === fallback.apiKey &&
         fallback.models.every((m) => p.models.includes(m)));
-      if (!duplicate) providers.push(fallback);
+      if (!duplicate) providers.unshift(fallback);
     }
   }
   return providers;
@@ -156,8 +160,9 @@ async function callLlmStep(
   onFallback: (info: { from: LlmProviderConfig; to: LlmProviderConfig; category: string }) => Promise<void>,
   deadlineAt: number,
 ): Promise<{ msg: any; provider: LlmProviderConfig }> {
-  // Flatten to capped attempts: primary models in order, then fallback
-  // provider models. Each attempt carries its exact model for tracing.
+  // Flatten to capped attempts in provider order: fallback models
+  // first when configured, primary models last resort. Each attempt
+  // carries its exact model for tracing.
   const attempts: LlmProviderConfig[] = providers.flatMap((provider) =>
     (provider.models.length ? provider.models : [provider.model]).map((model) => ({ ...provider, model })));
   const failures: string[] = [];
@@ -232,13 +237,14 @@ async function callLlmStep(
                attempts[nextIndex].baseUrl === provider.baseUrl &&
                attempts[nextIndex].apiKey === provider.apiKey) nextIndex++;
       }
-      // First pass exhausted: append the transiently failed fallback
-      // models once, in order, for a second pass in this same step. No
-      // tool from this step has run yet, so this cannot duplicate one.
-      if (nextIndex >= attempts.length && !secondPassStarted && secondPass.length > 0) {
+      // Fallback first pass exhausted: insert the transiently failed
+      // fallback models once, in order, for a second pass before the
+      // primary last resort. No tool from this step has run yet, so
+      // this cannot duplicate one.
+      if (!secondPassStarted && secondPass.length > 0 &&
+          (nextIndex >= attempts.length || attempts[nextIndex].label === "primary")) {
         secondPassStarted = true;
-        attempts.push(...secondPass);
-        nextIndex = i + 1;
+        attempts.splice(nextIndex, 0, ...secondPass);
       }
       const next = attempts[nextIndex];
       if (!next) break;
