@@ -48,4 +48,27 @@ describe("human tester regressions", () => {
     expect(page).toContain("selectedRequestId");
     expect(page).toContain("No human review required (auto-executed)");
   });
+
+  it("transient UI: toast cleared on new action, controls locked while busy", () => {
+    const page = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+    // clearToast defined and called when starting send/decide/reset
+    expect(page).toContain("const clearToast");
+    expect(page.match(/clearToast\(\);/g)?.length).toBeGreaterThanOrEqual(5);
+    // one busy flag disables presets, send, reset, approve, reject
+    expect(page).toContain("const uiBusy = resetBusy || submitBusy || decideBusy");
+    expect(page.match(/disabled=\{uiBusy/g)?.length).toBeGreaterThanOrEqual(5);
+    // resetting and processing states replace stale queue text
+    expect(page).toContain("Resetting demo data...");
+    expect(page).toContain("Agent is working on your request...");
+    expect(page).toContain("firstSyncDone && !resetBusy ? total");
+    // approval: refresh before toast, note cleared after success toast
+    const refreshAt = page.indexOf("await loadDetail(selectedId.current);\n      showToast(toastText, toastKind);");
+    expect(refreshAt).toBeGreaterThanOrEqual(0);
+    expect(page.indexOf('if (succeeded) setReviewNote("");')).toBeGreaterThan(refreshAt);
+    // toast bottom-anchored, never blocks controls, no top override
+    expect(css).toContain("bottom:18px");
+    expect(css).toContain("pointer-events:none");
+    expect(css).not.toContain(".toast{top:");
+  });
 });

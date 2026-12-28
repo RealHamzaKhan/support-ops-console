@@ -140,6 +140,13 @@ export default function Home() {
     setToast({ text, kind });
     toastTimer.current = setTimeout(() => setToast(null), 9000);
   }, []);
+  // A new action must never sit next to the previous action's toast
+  // (for example an old "Cancelled" toast during reset confirmation).
+  const clearToast = useCallback(() => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = null;
+    setToast(null);
+  }, []);
 
   const loadQueue = useCallback(async () => {
     const seq = ++queueSeq.current;
@@ -272,7 +279,9 @@ export default function Home() {
   }, [confirmDialog, showToast]);
 
   async function runRequest(custId: number, msg: string) {
+    if (submitBusy || resetBusy || decideBusy) return;
     if (!msg.trim()) { showToast("Customer message is empty.", "error"); return; }
+    clearToast();
     setSubmitBusy(true);
     try {
       const r = await fetch("/api/requests", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -305,7 +314,8 @@ export default function Home() {
     await runRequest(customerId, message);
   }
   function decide(kind: "approve" | "reject") {
-    if (!detail?.action || decideBusy) return;
+    if (!detail?.action || decideBusy || resetBusy || submitBusy) return;
+    clearToast();
     if (detailError) { showToast("Case detail sync is failing. Decisions are disabled until sync recovers.", "error"); return; }
     const a = detail.action;
     const partialWarning = a.type === "refund" && detail.order && !detail.order.redacted &&
@@ -334,6 +344,7 @@ export default function Home() {
   async function executeDecision(kind: "approve" | "reject") {
     if (!detail?.action || decideBusy) return;
     const a = detail.action;
+    clearToast();
     setDecideBusy(true);
     ownDecision.current = true;
     try {
@@ -341,33 +352,45 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reviewer: reviewer.trim() || "Reviewer", note: reviewNote.trim() }) });
       const d = await r.json().catch(() => ({}));
+      // Refresh first, toast after: the success message must never
+      // appear over a still-pending detail, and the review note is
+      // cleared only once the refreshed success state is on screen.
+      let toastText: string;
+      let toastKind: "ok" | "error" = "ok";
+      let succeeded = false;
       if (r.status === 409) {
         const who = d.current?.reviewer ? ` by ${d.current.reviewer}` : "";
         const when = d.current?.reviewed_at ? ` at ${new Date(d.current.reviewed_at).toLocaleTimeString()}` : "";
-        showToast(`Conflict: another reviewer already decided this case${who}${when}. Current state: ${humanStatus(d.current?.status)}. Screen refreshed.`, "error");
+        toastText = `Conflict: another reviewer already decided this case${who}${when}. Current state: ${humanStatus(d.current?.status)}. Screen refreshed.`;
+        toastKind = "error";
       } else if (r.status === 422) {
-        showToast(`Guardrails refused this approval: ${d.error?.message || "unsafe action"}. Nothing executed. Reject to close the case.`, "error");
+        toastText = `Guardrails refused this approval: ${d.error?.message || "unsafe action"}. Nothing executed. Reject to close the case.`;
+        toastKind = "error";
       } else if (!r.ok) {
-        showToast(`Decision failed (${r.status}): ${d.error?.message || "unknown error"}. Refreshing to show true state.`, "error");
+        toastText = `Decision failed (${r.status}): ${d.error?.message || "unknown error"}. Screen refreshed to show true state.`;
+        toastKind = "error";
       } else {
-        showToast(kind === "approve"
+        succeeded = true;
+        toastText = kind === "approve"
           ? (a.type === "escalation" ? "Escalation closed. No money moved." : "Approved. Guarded action executed exactly once.")
-          : "Rejected. No action executed.");
-        setReviewNote("");
+          : "Rejected. No action executed.";
       }
       await loadQueue(); await loadMeta();
       if (selectedId.current) await loadDetail(selectedId.current);
+      showToast(toastText, toastKind);
+      if (succeeded) setReviewNote("");
     } catch {
-      showToast("Network error during decision. Outcome unknown; do not click again until the screen refreshes.", "error");
-      loadQueue();
-      if (selectedId.current) loadDetail(selectedId.current);
+      await loadQueue(); await loadMeta();
+      if (selectedId.current) await loadDetail(selectedId.current);
+      showToast("Network error during decision. Outcome unknown; screen refreshed, check the case state before clicking again.", "error");
     } finally {
       setDecideBusy(false);
       setTimeout(() => { ownDecision.current = false; }, 4000);
     }
   }
   function reset() {
-    if (resetBusy || !firstSyncDone) return;
+    if (resetBusy || submitBusy || decideBusy || !firstSyncDone) return;
+    clearToast();
     setConfirmDialog({
       title: "Reset demo data?",
       body: "Reset demo data to seed state? All requests, actions, refunds (including cancellation refunds) and audit evidence will be cleared. This cannot be undone.",
@@ -377,6 +400,7 @@ export default function Home() {
     });
   }
   async function executeReset() {
+    clearToast();
     setResetBusy(true);
     try {
       const r = await fetch("/api/admin/reset", { method: "POST" });
@@ -443,6 +467,9 @@ export default function Home() {
     return { label, disabled: Boolean(orderDone) };
   }
   const anySyncError = Boolean(queueError || detailError || metaError);
+  // One action at a time: while resetting, sending, or deciding,
+  // every control that could act on stale state is disabled.
+  const uiBusy = resetBusy || submitBusy || decideBusy;
 
   return (
     <div className="wrap">
@@ -456,11 +483,11 @@ export default function Home() {
           </p>
         </div>
         <div className="stats" role="group" aria-label="Queue summary">
-          <div className="stat"><b>{firstSyncDone ? total : "\u2026"}</b><span>Requests</span></div>
-          <div className="stat"><b>{firstSyncDone ? pending : "\u2026"}</b><span>Pending approval</span></div>
-          <div className="stat"><b>{firstSyncDone ? auto : "\u2026"}</b><span>Auto-executed</span></div>
-          <div className="stat"><b>{firstSyncDone ? decided : "\u2026"}</b><span>Human decided</span></div>
-          <div className="stat"><b>{firstSyncDone ? failed : "\u2026"}</b><span>Failed</span></div>
+          <div className="stat"><b>{firstSyncDone && !resetBusy ? total : "\u2026"}</b><span>Requests</span></div>
+          <div className="stat"><b>{firstSyncDone && !resetBusy ? pending : "\u2026"}</b><span>Pending approval</span></div>
+          <div className="stat"><b>{firstSyncDone && !resetBusy ? auto : "\u2026"}</b><span>Auto-executed</span></div>
+          <div className="stat"><b>{firstSyncDone && !resetBusy ? decided : "\u2026"}</b><span>Human decided</span></div>
+          <div className="stat"><b>{firstSyncDone && !resetBusy ? failed : "\u2026"}</b><span>Failed</span></div>
         </div>
       </header>
       {!firstSyncDone && <div className="banner" role="status">Loading live data. Presets, sending and reset are disabled until the first successful sync, so labels and counts are never guessed.</div>}
@@ -470,55 +497,59 @@ export default function Home() {
       {banner && <div className="banner" role="status" aria-live="polite">{banner}</div>}
 
       <main className="grid">
-        <section className="card" aria-labelledby="new-request">
+        <section className="card" aria-labelledby="new-request" aria-busy={uiBusy}>
           <h2 id="new-request">New support request (test the agent)</h2>
           <p className="meta">Preset buttons run the case immediately. Expected outcome is shown, but the live agent decides the proposal.</p>
           <p className="meta"><strong>Reset demo data first</strong> for clean preset outcomes. Presets are one-shot: after a refund or cancellation, that order is closed and Sara trust drops below 80 with a 30-day recent-refund block, so auto presets then escalate. Run the auto-cancel preset from a clean seed before the Sara refund preset, or reset between them.</p>
           <div className="row">
-            <button type="button" className="secondary" onClick={reset} disabled={resetBusy || !firstSyncDone}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
+            <button type="button" className="secondary" onClick={reset} disabled={uiBusy || !firstSyncDone}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
             <span className="meta">Demo only. Anyone can reset; it clears all requests and evidence.</span>
           </div>
           <div className="chips">
             {PRESETS.map((p) => {
               const state = presetState(p);
               return (
-                <button key={p.label} type="button" className="chip" disabled={submitBusy || state.disabled || !firstSyncDone}
+                <button key={p.label} type="button" className="chip" disabled={uiBusy || state.disabled || !firstSyncDone}
                   onClick={() => { setCustomerId(p.customerId); setMessage(p.message); runRequest(p.customerId, p.message); }}>{state.label}</button>
               );
             })}
           </div>
           <form onSubmit={submit}>
             <label htmlFor="customer">Customer</label>
-            <select id="customer" ref={customerSelectRef} value={customerId} onChange={(e) => setCustomerId(Number(e.target.value))}>
+            <select id="customer" disabled={resetBusy} ref={customerSelectRef} value={customerId} onChange={(e) => setCustomerId(Number(e.target.value))}>
               {customers.length === 0 && <option value={1}>Loading customers...</option>}
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name} (trust {c.trust.score}, {c.total_orders} {c.total_orders === 1 ? "order" : "orders"}, {c.past_refund_count} past {c.past_refund_count === 1 ? "refund" : "refunds"} incl. cancellation refunds)</option>)}
             </select>
             <label htmlFor="message">Customer message</label>
-            <textarea id="message" rows={3} value={message} maxLength={2000}
+            <textarea id="message" disabled={resetBusy} rows={3} value={message} maxLength={2000}
               onChange={(e) => setMessage(e.target.value)} required />
             <span className="meta">{message.length} of 2000 characters</span>
-            <button className="primary" disabled={submitBusy || !message.trim() || !firstSyncDone}>{submitBusy ? "Agent working..." : "Send to AI agent"}</button>
+            <button className="primary" disabled={uiBusy || !message.trim() || !firstSyncDone}>{submitBusy ? "Agent working..." : "Send to AI agent"}</button>
           </form>
           <h3>Seeded orders (demo data)</h3>
           <p className="seed">{orders.length === 0 ? "Loading orders..." : orders.map((o) => `#${o.id} ${o.item_name}, ${money(o.paid_cents)}, ${o.status}, ${customerName(o.customer_id)}`).join(" | ")}</p>
         </section>
 
-        <section className="card" aria-labelledby="queue">
+        <section className="card" aria-labelledby="queue" aria-busy={resetBusy || submitBusy}>
           <h2 id="queue">Queue</h2>
           <p className="meta">Order: high-priority pending first, then other pending (oldest first), then newest.</p>
           <div className="chips" role="group" aria-label="Queue filter">
             {FILTERS.map((f) => (
               <button key={f.id} type="button" className={`chip ${filter === f.id ? "chip-active" : ""}`}
-                aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>{f.label}</button>
+                aria-pressed={filter === f.id} disabled={resetBusy} onClick={() => setFilter(f.id)}>{f.label}</button>
             ))}
           </div>
-          {total > queue.length && <p className="meta">Showing latest {queue.length} of {total} requests. Pending cases are listed first.</p>}
-          {loading ? <p className="empty">Loading queue...</p>
-          : visibleQueue.length === 0 ? <p className="empty">{queue.length === 0 ? "No requests yet. Send a test request to the agent." : "No requests in this filter."}</p> : (
+          {!resetBusy && total > queue.length && <p className="meta">Showing latest {queue.length} of {total} requests. Pending cases are listed first.</p>}
+          {submitBusy && (
+            <p className="empty" role="status" aria-live="polite">Agent is working on your request...</p>
+          )}
+          {resetBusy ? <p className="empty" role="status" aria-live="polite">Resetting demo data...</p>
+          : loading ? <p className="empty">Loading queue...</p>
+          : visibleQueue.length === 0 ? <p className="empty">{submitBusy ? "Agent is working on your request..." : queue.length === 0 ? "No requests yet. Send a test request to the agent." : "No requests in this filter."}</p> : (
             <ul className="queue">
               {visibleQueue.map((q) => (
                 <li key={q.id}>
-                  <button type="button" className="qitem" aria-current={detail?.request?.id === q.id ? "true" : undefined}
+                  <button type="button" className="qitem" disabled={resetBusy} aria-current={detail?.request?.id === q.id ? "true" : undefined}
                     onClick={() => selectCase(q.id)}>
                     <span>{badge(q.action_status, q.status)}
                       {q.priority === "high" && q.action_status === "pending_approval" && <span className="badge b-high">high priority</span>}
@@ -584,13 +615,13 @@ export default function Home() {
                   {a?.status === "pending_approval" && (
                     <div>
                       <label htmlFor="reviewer">Reviewer name (this tab)</label>
-                      <input id="reviewer" type="text" value={reviewer} maxLength={80}
+                      <input id="reviewer" disabled={decideBusy} type="text" value={reviewer} maxLength={80}
                         onChange={(e) => {
                           setReviewer(e.target.value);
                           try { window.sessionStorage.setItem("reviewerName", e.target.value); } catch { /* storage unavailable */ }
                         }} />
                       <label htmlFor="review-note">Review note (optional, saved in audit)</label>
-                      <input id="review-note" type="text" value={reviewNote} maxLength={500} onChange={(e) => setReviewNote(e.target.value)} />
+                      <input id="review-note" disabled={decideBusy} type="text" value={reviewNote} maxLength={500} onChange={(e) => setReviewNote(e.target.value)} />
                       {hardBlock && <div className="banner banner-error" role="alert">Cannot approve: {hardBlock}</div>}
                       {isPartialRefund && (
                         <div className="banner banner-error" role="alert">
@@ -599,8 +630,8 @@ export default function Home() {
                       )}
                       {detailError && <p className="meta" role="alert">Approve and reject are disabled: case detail sync is failing, so this screen may be stale. Wait for sync to recover.</p>}
                       <div className="row" style={{ marginTop: 12 }}>
-                        <button type="button" className="primary" style={{ marginTop: 0 }} disabled={decideBusy || Boolean(hardBlock) || Boolean(detailError)} onClick={() => decide("approve")}>{decideBusy ? "Working..." : approveLabel}</button>
-                        <button type="button" className="danger" disabled={decideBusy || Boolean(detailError)} onClick={() => decide("reject")}>Reject</button>
+                        <button type="button" className="primary" style={{ marginTop: 0 }} disabled={uiBusy || Boolean(hardBlock) || Boolean(detailError)} onClick={() => decide("approve")}>{decideBusy ? "Working..." : approveLabel}</button>
+                        <button type="button" className="danger" disabled={uiBusy || Boolean(detailError)} onClick={() => decide("reject")}>Reject</button>
                       </div>
                       <p className="meta">Approval runs the same guardrail checks again inside a database transaction. If another reviewer decided first, you will see a conflict message and refreshed state.</p>
                     </div>
