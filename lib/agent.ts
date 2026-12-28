@@ -361,6 +361,10 @@ export async function createRequestAndRunAgent(
           [run.id, request.id, step, toolName, JSON.stringify(argsValid ? args : { unparseable_arguments: String(call.function?.arguments || "").slice(0, 500) }),
            JSON.stringify({ status: "running" }), provider.label, provider.model],
         );
+        // Audit the tool intent BEFORE execution: propose tools write
+        // action_proposed / action_auto_executed during runTool, so an
+        // after-the-fact tool_called event would read out of order.
+        await audit(db, request.id, null, "tool_called", { step, tool: toolName });
         let result: unknown;
         if (!argsValid) {
           result = { ok: false, error: "invalid_arguments", message: "Tool arguments were not valid JSON. Escalate to a human." };
@@ -375,7 +379,6 @@ export async function createRequestAndRunAgent(
         }
         await db.query("UPDATE tool_calls SET result=$2::jsonb WHERE id=$1",
           [tcIns.rows[0].id, JSON.stringify(result)]);
-        await audit(db, request.id, null, "tool_called", { step, tool: toolName });
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
       }
       if (step === 6 && !finalText) finalText = "Agent reached the 6-step tool limit.";

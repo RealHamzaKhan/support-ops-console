@@ -4,12 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 const money = (c: number | null | undefined) =>
   c == null ? "not applicable" : `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const PRESETS = [
-  { label: "Trusted small damaged refund (expect auto)", customerId: 1, orderId: 1041, expectAuto: true, message: "My ceramic mug set from order 1041 arrived damaged. I want a refund." },
-  { label: "Refund order 1043 (expect escalate: amount)", customerId: 1, orderId: 1043, expectAuto: false, message: "I want a refund for order 1043. The shoes are damaged." },
-  { label: "Cancel unshipped order (expect auto)", customerId: 1, orderId: 1044, expectAuto: true, message: "Cancel my order 1044, it has not shipped yet." },
-  { label: "Cancel shipped order (expect refusal)", customerId: 1, orderId: 1045, expectAuto: false, message: "Cancel my order 1045 please." },
-  { label: "Replacement for damaged shoes", customerId: 1, orderId: 1043, expectAuto: false, message: "Order 1043 arrived damaged, send a replacement." },
-  { label: "New customer small refund (expect escalate: trust)", customerId: 3, orderId: 3043, expectAuto: false, message: "My phone case from order 3043 is defective. I want a refund." },
+  { label: "Small damaged refund: auto", customerId: 1, orderId: 1041, expectAuto: true, message: "My ceramic mug set from order 1041 arrived damaged. I want a refund." },
+  { label: "Refund 1043: escalates, amount", customerId: 1, orderId: 1043, expectAuto: false, message: "I want a refund for order 1043. The shoes are damaged." },
+  { label: "Cancel unshipped: auto", customerId: 1, orderId: 1044, expectAuto: true, message: "Cancel my order 1044, it has not shipped yet." },
+  { label: "Cancel shipped: refusal", customerId: 1, orderId: 1045, expectAuto: false, message: "Cancel my order 1045 please." },
+  { label: "Replacement: human approval", customerId: 1, orderId: 1043, expectAuto: false, message: "Order 1043 arrived damaged, send a replacement." },
+  { label: "New customer refund: escalates, trust", customerId: 3, orderId: 3043, expectAuto: false, message: "My phone case from order 3043 is defective. I want a refund." },
   { label: "Wrong customer order", customerId: 3, orderId: 1043, expectAuto: false, message: "I want a refund for order 1043." },
   { label: "Fake order number", customerId: 1, orderId: null as number | null, expectAuto: false, message: "I want a refund for order 99999." },
 ];
@@ -32,17 +32,39 @@ function auditSummary(e: any): string {
   const d = e.detail || {};
   const parts: string[] = [];
   if (d.reviewer) parts.push(`by ${d.reviewer}`);
-  if (d.note) parts.push(`note: ${d.note}`);
+  if (d.note) parts.push(`note: ${stripMarkdown(d.note)}`);
   if (d.tool) parts.push(`tool ${d.tool}${d.step ? ` (step ${d.step})` : ""}`);
   if (d.policy) parts.push(`policy: ${d.policy}`);
   if (d.trust_score != null) parts.push(`trust ${d.trust_score}`);
   if (d.code) parts.push(`code: ${d.code}`);
-  if (d.message) parts.push(String(d.message));
+  if (d.message) parts.push(stripMarkdown(d.message));
   if (d.error) parts.push(`error: ${String(d.error).slice(0, 160)}`);
   if (d.result?.executed) parts.push(`executed: ${d.result.executed}${d.result.amount_cents != null ? ` ${money(d.result.amount_cents)}` : ""}`);
   if (d.from_model || d.to_model) parts.push(`${d.from_model || d.from || ""} to ${d.to_model || d.to || ""}${d.reason ? ` (${d.reason})` : ""}`);
-  if (d.final_text) parts.push(String(d.final_text).slice(0, 160));
+  if (d.final_text) parts.push(stripMarkdown(d.final_text).slice(0, 160));
   return parts.join(" | ");
+}
+function stripMarkdown(text: unknown): string {
+  return String(text ?? "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "");
+}
+function humanStatus(status: string | null | undefined): string {
+  const map: Record<string, string> = {
+    pending_approval: "escalated, waiting for human approval",
+    auto_pending: "auto-executing", auto_executed: "auto-executed",
+    approved: "approved and executed", rejected: "rejected", failed: "failed",
+    escalated: "escalated to a human", completed: "completed", processing: "processing",
+  };
+  return map[status || ""] || String(status || "unknown").replaceAll("_", " ");
+}
+function approveLabelText(a: any, order: any): string {
+  if (!a) return "Approve";
+  if (a.type === "escalation") return "Close escalation (no money moves)";
+  if (a.type === "replacement") return `Approve replacement for order ${a.order_id ?? "-"} (no refund amount)`;
+  return `Approve ${a.type} of ${money(a.amount_cents ?? order?.paid_cents)} for order ${a.order_id ?? "-"}`;
 }
 function badge(actionStatus: string | null, requestStatus?: string) {
   if (requestStatus === "failed") return <span className="badge b-failed">Failed</span>;
@@ -57,9 +79,14 @@ function badge(actionStatus: string | null, requestStatus?: string) {
 const PASS_REASON = /(meets the|All auto-execution conditions passed)/;
 function queueReason(q: any): string {
   const reasons: string[] = Array.isArray(q.policy_reasons) ? q.policy_reasons : [];
-  const failing = reasons.find((r) => !PASS_REASON.test(r));
   if (q.action_status === "auto_executed") return "All auto-execution conditions passed.";
-  return failing || q.action_reason || "No decision yet.";
+  const failing = reasons.filter((r) => !PASS_REASON.test(r));
+  if (failing.length === 0) return stripMarkdown(q.action_reason || "No decision yet.");
+  const rank = (r: string) =>
+    /more than|above the|already (shipped|delivered|refunded|cancelled)|different customer|wrong customer|partial/i.test(r) ? 0
+    : /recent refund|replacement|escalat/i.test(r) ? 1
+    : /trust/i.test(r) ? 3 : 2;
+  return [...failing].sort((x, y) => rank(x) - rank(y)).map(stripMarkdown).join(" ");
 }
 const FILTERS = [
   { id: "all", label: "All" }, { id: "pending", label: "Pending" },
@@ -90,6 +117,13 @@ export default function Home() {
   const [metaError, setMetaError] = useState("");
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [filter, setFilter] = useState<string>("all");
+  const [confirmDialog, setConfirmDialog] = useState<null | {
+    title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => void;
+  }>(null);
+  const [firstSyncDone, setFirstSyncDone] = useState(false);
+  const syncOk = useRef({ queue: false, meta: false });
+  const confirmCancelRef = useRef<HTMLButtonElement | null>(null);
+  const confirmBoxRef = useRef<HTMLDivElement | null>(null);
   const selectedId = useRef<number | null>(null);
   const detailSeq = useRef(0);
   const queueSeq = useRef(0);
@@ -118,6 +152,8 @@ export default function Home() {
       if (d.counts) setCounts(d.counts);
       setLastSync(new Date());
       setQueueError("");
+      syncOk.current.queue = true;
+      if (syncOk.current.meta) setFirstSyncDone(true);
     } catch {
       if (seq === queueSeq.current) {
         setQueueError("Queue sync is failing. The queue below may be stale. Wait for sync to recover before trusting queue counts.");
@@ -126,6 +162,7 @@ export default function Home() {
   }, []);
   const loadDetail = useCallback(async (id: number, opts: { clearFirst?: boolean } = {}) => {
     selectedId.current = id;
+    try { window.sessionStorage.setItem("selectedRequestId", String(id)); } catch { /* storage unavailable */ }
     const seq = ++detailSeq.current;
     if (opts.clearFirst) { setDetail(null); setDetailLoading(true); prevDetailStatus.current = null; }
     try {
@@ -135,6 +172,7 @@ export default function Home() {
         // The case is gone, most likely a demo reset by someone else.
         setDetail(null);
         selectedId.current = null;
+        try { window.sessionStorage.removeItem("selectedRequestId"); } catch { /* storage unavailable */ }
         prevDetailStatus.current = null;
         setDetailError("");
         setBanner("This case no longer exists. Demo data may have been reset. Select another case from the queue, or reset demo data and run a preset again.");
@@ -148,7 +186,7 @@ export default function Home() {
       if (prevDetailStatus.current === "pending_approval" && newStatus !== "pending_approval" && !ownDecision.current) {
         const who = d.action?.reviewer ? ` by ${d.action.reviewer}` : "";
         // Announce only. Never steal focus for a remote decision.
-        setBanner(`This case was decided${who}. Current state: ${newStatus}. This case is closed.`);
+        setBanner(`This case was decided${who}. Current state: ${humanStatus(newStatus)}. This case is closed.`);
       }
       prevDetailStatus.current = newStatus;
       setDetail(d);
@@ -172,6 +210,8 @@ export default function Home() {
       if (seq !== metaSeq.current) return; // stale response, ignore
       setCustomers(d.customers); setOrders(d.orders);
       setMetaError("");
+      syncOk.current.meta = true;
+      if (syncOk.current.queue) setFirstSyncDone(true);
     } catch {
       if (seq === metaSeq.current) {
         setMetaError("Customer and order sync is failing. Preset labels and seeded orders below may be stale.");
@@ -191,8 +231,15 @@ export default function Home() {
       }
       setReviewer(name);
     } catch { /* storage unavailable, keep default */ }
-    (async () => { await Promise.all([loadMeta(), loadQueue()]); setLoading(false); })();
-  }, [loadMeta, loadQueue]);
+    (async () => {
+      await Promise.all([loadMeta(), loadQueue()]);
+      setLoading(false);
+      try {
+        const saved = Number(window.sessionStorage.getItem("selectedRequestId"));
+        if (Number.isInteger(saved) && saved > 0) loadDetail(saved, { clearFirst: true });
+      } catch { /* storage unavailable */ }
+    })();
+  }, [loadMeta, loadQueue, loadDetail]);
   // Honest concurrent state: poll so another reviewer's decision appears
   // here without a manual refresh. Sequenced loads prevent stale responses
   // from overwriting the selected case.
@@ -203,6 +250,26 @@ export default function Home() {
     }, 3000);
     return () => clearInterval(t);
   }, [loadQueue, loadMeta, loadDetail]);
+
+  useEffect(() => {
+    if (!confirmDialog) return;
+    confirmCancelRef.current?.focus();
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setConfirmDialog(null);
+        showToast("Cancelled. Nothing was changed.");
+      } else if (e.key === "Tab" && confirmBoxRef.current) {
+        const focusable = Array.from(confirmBoxRef.current.querySelectorAll<HTMLElement>("button:not(:disabled)"));
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [confirmDialog, showToast]);
 
   async function runRequest(custId: number, msg: string) {
     if (!msg.trim()) { showToast("Customer message is empty.", "error"); return; }
@@ -226,7 +293,7 @@ export default function Home() {
         await loadDetail(d.request.id, { clearFirst: true });
         detailRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       }
-      showToast(`Request processed. Outcome: ${d.action?.status || d.request?.status}.`);
+      showToast(`Request processed. Outcome: ${humanStatus(d.action?.status || d.request?.status)}.`);
     } catch {
       const text = "Network error while sending the request. Outcome unknown; the queue will refresh automatically.";
       setBanner(text); showToast(text, "error");
@@ -237,7 +304,7 @@ export default function Home() {
     e.preventDefault();
     await runRequest(customerId, message);
   }
-  async function decide(kind: "approve" | "reject") {
+  function decide(kind: "approve" | "reject") {
     if (!detail?.action || decideBusy) return;
     if (detailError) { showToast("Case detail sync is failing. Decisions are disabled until sync recovers.", "error"); return; }
     const a = detail.action;
@@ -245,21 +312,28 @@ export default function Home() {
       a.amount_cents != null && a.amount_cents < detail.order.paid_cents
       ? ` Warning: this is a partial refund. Approving closes the order and the remaining ${money(detail.order.paid_cents - a.amount_cents)} can never be refunded.`
       : "";
-    if (kind === "approve") {
-      const summary = a.type === "escalation"
+    const body = kind === "approve"
+      ? a.type === "escalation"
         ? "Close this escalation? No money will move."
         : a.type === "replacement"
         ? `Approve replacement item for order ${a.order_id ?? "-"}? No refund amount will be paid. This executes immediately and cannot be undone.`
-        : `Approve ${a.type} of ${money(a.amount_cents ?? detail.order?.paid_cents)} for order ${a.order_id ?? "-"}? This executes immediately and cannot be undone.${partialWarning}`;
-      if (!confirm(summary)) return;
-    } else {
-      const summary = a.type === "escalation"
+        : `Approve ${a.type} of ${money(a.amount_cents ?? detail.order?.paid_cents)} for order ${a.order_id ?? "-"}? This executes immediately and cannot be undone.${partialWarning}`
+      : a.type === "escalation"
         ? "Reject and close this escalation? No money will move."
         : a.type === "replacement"
         ? `Reject the replacement for order ${a.order_id ?? "-"}? Nothing will be sent and the case will close.`
         : `Reject this ${a.type} (${actionAmountText(a, detail.order)}) for order ${a.order_id ?? "-"}? Nothing will execute and the case will close.`;
-      if (!confirm(summary)) return;
-    }
+    setConfirmDialog({
+      title: kind === "approve" ? "Confirm approval" : "Confirm rejection",
+      body,
+      confirmLabel: kind === "approve" ? approveLabelText(a, detail.order) : "Reject and close case",
+      danger: kind === "reject",
+      onConfirm: () => { void executeDecision(kind); },
+    });
+  }
+  async function executeDecision(kind: "approve" | "reject") {
+    if (!detail?.action || decideBusy) return;
+    const a = detail.action;
     setDecideBusy(true);
     ownDecision.current = true;
     try {
@@ -270,7 +344,7 @@ export default function Home() {
       if (r.status === 409) {
         const who = d.current?.reviewer ? ` by ${d.current.reviewer}` : "";
         const when = d.current?.reviewed_at ? ` at ${new Date(d.current.reviewed_at).toLocaleTimeString()}` : "";
-        showToast(`Conflict: another reviewer already decided this case${who}${when}. Current state: ${d.current?.status}. Screen refreshed.`, "error");
+        showToast(`Conflict: another reviewer already decided this case${who}${when}. Current state: ${humanStatus(d.current?.status)}. Screen refreshed.`, "error");
       } else if (r.status === 422) {
         showToast(`Guardrails refused this approval: ${d.error?.message || "unsafe action"}. Nothing executed. Reject to close the case.`, "error");
       } else if (!r.ok) {
@@ -292,8 +366,17 @@ export default function Home() {
       setTimeout(() => { ownDecision.current = false; }, 4000);
     }
   }
-  async function reset() {
-    if (!confirm("Reset demo data to seed state? All requests, actions, refunds and audit evidence will be cleared.")) return;
+  function reset() {
+    if (resetBusy || !firstSyncDone) return;
+    setConfirmDialog({
+      title: "Reset demo data?",
+      body: "Reset demo data to seed state? All requests, actions, refunds (including cancellation refunds) and audit evidence will be cleared. This cannot be undone.",
+      confirmLabel: "Reset demo data",
+      danger: true,
+      onConfirm: () => { void executeReset(); },
+    });
+  }
+  async function executeReset() {
     setResetBusy(true);
     try {
       const r = await fetch("/api/admin/reset", { method: "POST" });
@@ -301,6 +384,7 @@ export default function Home() {
       if (!r.ok) { showToast(`Reset refused: ${d.error?.message || r.status}`, "error"); return; }
       detailSeq.current++;
       setDetail(null); selectedId.current = null; prevDetailStatus.current = null; setBanner("");
+      try { window.sessionStorage.removeItem("selectedRequestId"); } catch { /* storage unavailable */ }
       await loadQueue(); await loadMeta();
       showToast("Demo data reset to seed state.");
     } catch {
@@ -338,10 +422,7 @@ export default function Home() {
     else if (a.type === "refund" && order?.status === "refunded") hardBlock = "Order already refunded. Approval will be refused. Reject to close.";
     else if (a.type === "refund" && order && a.amount_cents > order.paid_cents) hardBlock = "Refund is more than the paid amount. Approval will be refused. Reject to close.";
   }
-  const approveLabel = !a ? "Approve"
-    : a.type === "escalation" ? "Close escalation (no money moves)"
-    : a.type === "replacement" ? `Approve replacement for order ${a.order_id ?? "-"} (no refund amount)`
-    : `Approve ${a.type} of ${money(a.amount_cents ?? order?.paid_cents)} for order ${a.order_id ?? "-"}`;
+  const approveLabel = approveLabelText(a, order);
   const isPartialRefund = Boolean(a?.type === "refund" && order && !order.redacted &&
     a.amount_cents != null && a.amount_cents < order.paid_cents);
   // Dynamic preset labels from live polled state, so a label never
@@ -355,10 +436,9 @@ export default function Home() {
     const trustLow = customer && customer.trust.score < 80;
     let label = p.label;
     if (orderDone) {
-      label = `${p.label} (order already ${orderRow.status}, reset first)`;
+      label = `${p.label} (already ${orderRow.status}: reset)`;
     } else if (p.expectAuto && (trustLow || recentRefund)) {
-      label = p.label.replace("(expect auto)",
-        `(expect escalate now: ${trustLow ? `trust ${customer.trust.score} below 80` : "recent refund within 30 days"}, reset to rerun auto)`);
+      label = `${p.label.replace(": auto", ": escalates now")} (${trustLow ? `trust ${customer.trust.score}` : "recent refund"}: reset for auto)`;
     }
     return { label, disabled: Boolean(orderDone) };
   }
@@ -376,13 +456,14 @@ export default function Home() {
           </p>
         </div>
         <div className="stats" role="group" aria-label="Queue summary">
-          <div className="stat"><b>{total}</b><span>Requests</span></div>
-          <div className="stat"><b>{pending}</b><span>Pending approval</span></div>
-          <div className="stat"><b>{auto}</b><span>Auto-executed</span></div>
-          <div className="stat"><b>{decided}</b><span>Human decided</span></div>
-          <div className="stat"><b>{failed}</b><span>Failed</span></div>
+          <div className="stat"><b>{firstSyncDone ? total : "\u2026"}</b><span>Requests</span></div>
+          <div className="stat"><b>{firstSyncDone ? pending : "\u2026"}</b><span>Pending approval</span></div>
+          <div className="stat"><b>{firstSyncDone ? auto : "\u2026"}</b><span>Auto-executed</span></div>
+          <div className="stat"><b>{firstSyncDone ? decided : "\u2026"}</b><span>Human decided</span></div>
+          <div className="stat"><b>{firstSyncDone ? failed : "\u2026"}</b><span>Failed</span></div>
         </div>
       </header>
+      {!firstSyncDone && <div className="banner" role="status">Loading live data. Presets, sending and reset are disabled until the first successful sync, so labels and counts are never guessed.</div>}
       {queueError && <div className="banner banner-error" role="alert">{queueError}</div>}
       {detailError && <div className="banner banner-error" role="alert">{detailError}</div>}
       {metaError && <div className="banner banner-error" role="alert">{metaError}</div>}
@@ -394,14 +475,14 @@ export default function Home() {
           <p className="meta">Preset buttons run the case immediately. Expected outcome is shown, but the live agent decides the proposal.</p>
           <p className="meta"><strong>Reset demo data first</strong> for clean preset outcomes. Presets are one-shot: after a refund or cancellation, that order is closed and Sara trust drops below 80 with a 30-day recent-refund block, so auto presets then escalate. Run the auto-cancel preset from a clean seed before the Sara refund preset, or reset between them.</p>
           <div className="row">
-            <button type="button" className="secondary" onClick={reset} disabled={resetBusy}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
+            <button type="button" className="secondary" onClick={reset} disabled={resetBusy || !firstSyncDone}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
             <span className="meta">Demo only. Anyone can reset; it clears all requests and evidence.</span>
           </div>
           <div className="chips">
             {PRESETS.map((p) => {
               const state = presetState(p);
               return (
-                <button key={p.label} type="button" className="chip" disabled={submitBusy || state.disabled}
+                <button key={p.label} type="button" className="chip" disabled={submitBusy || state.disabled || !firstSyncDone}
                   onClick={() => { setCustomerId(p.customerId); setMessage(p.message); runRequest(p.customerId, p.message); }}>{state.label}</button>
               );
             })}
@@ -410,22 +491,21 @@ export default function Home() {
             <label htmlFor="customer">Customer</label>
             <select id="customer" ref={customerSelectRef} value={customerId} onChange={(e) => setCustomerId(Number(e.target.value))}>
               {customers.length === 0 && <option value={1}>Loading customers...</option>}
-              {customers.map((c) => <option key={c.id} value={c.id}>{c.name} (trust {c.trust.score}, {c.total_orders} {c.total_orders === 1 ? "order" : "orders"}, {c.past_refund_count} past {c.past_refund_count === 1 ? "refund" : "refunds"})</option>)}
+              {customers.map((c) => <option key={c.id} value={c.id}>{c.name} (trust {c.trust.score}, {c.total_orders} {c.total_orders === 1 ? "order" : "orders"}, {c.past_refund_count} past {c.past_refund_count === 1 ? "refund" : "refunds"} incl. cancellation refunds)</option>)}
             </select>
             <label htmlFor="message">Customer message</label>
             <textarea id="message" rows={3} value={message} maxLength={2000}
               onChange={(e) => setMessage(e.target.value)} required />
             <span className="meta">{message.length} of 2000 characters</span>
-            <button className="primary" disabled={submitBusy || !message.trim()}>{submitBusy ? "Agent working..." : "Send to AI agent"}</button>
+            <button className="primary" disabled={submitBusy || !message.trim() || !firstSyncDone}>{submitBusy ? "Agent working..." : "Send to AI agent"}</button>
           </form>
           <h3>Seeded orders (demo data)</h3>
           <p className="seed">{orders.length === 0 ? "Loading orders..." : orders.map((o) => `#${o.id} ${o.item_name}, ${money(o.paid_cents)}, ${o.status}, ${customerName(o.customer_id)}`).join(" | ")}</p>
-          <button type="button" className="secondary" onClick={reset} disabled={resetBusy}>{resetBusy ? "Resetting..." : "Reset demo data"}</button>
-          <span className="meta"> Demo only. Restores seed orders and clears all requests and evidence.</span>
         </section>
 
         <section className="card" aria-labelledby="queue">
           <h2 id="queue">Queue</h2>
+          <p className="meta">Order: high-priority pending first, then other pending (oldest first), then newest.</p>
           <div className="chips" role="group" aria-label="Queue filter">
             {FILTERS.map((f) => (
               <button key={f.id} type="button" className={`chip ${filter === f.id ? "chip-active" : ""}`}
@@ -480,7 +560,7 @@ export default function Home() {
                 <strong>Decision summary:</strong>{" "}
                 {a ? `${a.type} ${a.order_id ? `on order ${a.order_id}` : ""}, ${actionAmountText(a, order)}, ` : "no action proposed, "}
                 customer {req.customer_name}, trust {req.trust_score} of 100 at request time
-                {order && !order.redacted ? `, order ${order.status}, paid ${money(order.paid_cents)}` : ""}
+                {order && !order.redacted ? `, order status now: ${order.status}, paid ${money(order.paid_cents)}` : ""}
                 {order?.redacted ? ", order belongs to a different customer (details hidden)" : ""}.
                 {" "}Why: {a ? queueReason({ ...a, action_status: a.status, policy_reasons: a.policy_reasons, action_reason: a.reason }) : "agent made no proposal."}
               </div>
@@ -491,9 +571,9 @@ export default function Home() {
                     <dt>Type</dt><dd>{a.type}</dd>
                     <dt>Order</dt><dd>{a.order_id ?? "none"}</dd>
                     <dt>Amount</dt><dd>{actionAmountText(a, order)}</dd>
-                    <dt>Agent reason</dt><dd>{a.reason}</dd>
+                    <dt>Agent reason</dt><dd>{stripMarkdown(a.reason)}</dd>
                     <dt>Policy decision</dt><dd>{a.policy_decision === "auto" ? "Auto-execute (all conditions passed)" : "Escalate to human"}</dd>
-                    <dt>Reviewer</dt><dd>{a.reviewer ? `${a.reviewer}${a.reviewed_at ? ` at ${new Date(a.reviewed_at).toLocaleString()}` : ""}` : "Not reviewed yet"}</dd>
+                    <dt>Reviewer</dt><dd>{a.reviewer ? `${a.reviewer}${a.reviewed_at ? ` at ${new Date(a.reviewed_at).toLocaleString()}` : ""}` : a.status === "auto_executed" ? "No human review required (auto-executed)" : "Not reviewed yet"}</dd>
                     {a.review_note && <><dt>Review note</dt><dd>{a.review_note}</dd></>}
                     {a.execution_result && <><dt>Execution</dt><dd>{a.execution_result.executed || "executed"}{a.execution_result.amount_cents != null ? `, ${money(a.execution_result.amount_cents)}` : ""}{a.execution_result.refund_id ? `, refund #${a.execution_result.refund_id}` : ""}</dd></>}
                   </dl> : <p className="meta">No action proposed.</p>}
@@ -532,7 +612,7 @@ export default function Home() {
                     <p className="meta">Order #{order.id} belongs to a different customer. Item and amount details are hidden. Reject this case.</p>
                   ) : order ? <dl className="kv">
                     <dt>Order</dt><dd>#{order.id} {order.item_name}</dd>
-                    <dt>Status</dt><dd>{order.status}</dd>
+                    <dt>Status now</dt><dd>{order.status} (live order state; trust is at request time)</dd>
                     <dt>Paid</dt><dd>{money(order.paid_cents)}</dd>
                     <dt>Customer</dt><dd>{customerName(order.customer_id)} (ID {order.customer_id})</dd>
                     <dt>Order date</dt><dd>{new Date(order.created_at).toLocaleString()}</dd>
@@ -540,7 +620,7 @@ export default function Home() {
                   <h3>Trust score breakdown at request time: {req.trust_score} of 100</h3>
                   <ul className="tight">{(req.trust_reasons || []).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
                   <h3>Agent final summary</h3>
-                  <p className="meta">{detail.runs?.[detail.runs.length - 1]?.final_text || detail.runs?.[detail.runs.length - 1]?.error || "No summary."}</p>
+                  <p className="meta">{stripMarkdown(detail.runs?.[detail.runs.length - 1]?.final_text || detail.runs?.[detail.runs.length - 1]?.error || "No summary.")}</p>
                 </div>
               </div>
               <h3>Tool trace (every agent step, persisted)</h3>
@@ -571,6 +651,23 @@ export default function Home() {
           )}
         </section>
       </main>
+      {confirmDialog && (
+        <div className="dialog-backdrop" onClick={() => { setConfirmDialog(null); showToast("Cancelled. Nothing was changed."); }}>
+          <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
+            aria-describedby="confirm-body" ref={confirmBoxRef} onClick={(e) => e.stopPropagation()}>
+            <h2 id="confirm-title">{confirmDialog.title}</h2>
+            <p id="confirm-body">{confirmDialog.body}</p>
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
+              <button type="button" className="secondary" ref={confirmCancelRef}
+                onClick={() => { setConfirmDialog(null); showToast("Cancelled. Nothing was changed."); }}>Cancel</button>
+              <button type="button" className={confirmDialog.danger ? "danger" : "primary"} style={{ marginTop: 0 }}
+                onClick={() => { const fn = confirmDialog.onConfirm; setConfirmDialog(null); fn(); }}>
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <div aria-live="polite" role="status">
         {toast && <div className={`toast ${toast.kind === "error" ? "toast-error" : ""}`}>{toast.text}</div>}
       </div>

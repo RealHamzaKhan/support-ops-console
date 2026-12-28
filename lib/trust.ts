@@ -26,10 +26,10 @@ export function computeTrustScore(c: CustomerFacts, now = new Date()): TrustResu
   const ratio = c.total_orders > 0 ? c.past_refund_count / c.total_orders : 0;
   const historyWeight = Math.min(c.total_orders, 10) / 10;
   const healthPts = Math.round(Math.max(0, 30 * (1 - ratio * 3)) * historyWeight);
-  reasons.push(`${c.past_refund_count} past refunds on ${c.total_orders} orders (${Math.round(ratio * 100)}% refund rate): +${healthPts} points`);
+  reasons.push(`${c.past_refund_count} past refunds (including cancellation refunds) on ${c.total_orders} orders (${Math.round(ratio * 100)}% refund rate including cancellation refunds): +${healthPts} points`);
   // Refund recency: up to 20 points. A recent refund lowers trust.
   let recencyPts = 20;
-  let recencyText = "No past refund on record";
+  let recencyText = "No past refund (including cancellation refund) on record";
   if (c.last_refund_at) {
     const days = Math.floor((now.getTime() - new Date(c.last_refund_at).getTime()) / (24 * 3600 * 1000));
     recencyPts = days > 365 ? 20 : days > 180 ? 15 : days > 90 ? 10 : days > 30 ? 5 : 0;

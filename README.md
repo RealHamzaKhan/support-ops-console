@@ -65,7 +65,7 @@ IDs in URLs must be canonical positive int32 integers (`1e2`, `+1`, `01` and val
 
 ## Test guardrails and concurrency yourself
 
-84 automated tests (guardrails, double refund, double approve, concurrent different-order auto refunds, trust policy, intent wording, injection markers, stale sweeper, input validation, agent loop with a stubbed LLM, provider fallback and model rotation on 404/429/malformed/timeout with duplicate-proposal protection):
+86 automated tests (guardrails, double refund, double approve, concurrent different-order auto refunds, trust policy, intent wording, injection markers, stale sweeper, input validation, agent loop with a stubbed LLM, provider fallback and model rotation on 404/429/malformed/timeout with duplicate-proposal protection):
 
 ```bash
 npm test
@@ -129,6 +129,6 @@ Demo seed data, no reviewer or customer authentication on the public demo (free-
 - Live deployment: https://support-ops-console-pied.vercel.app
 - Key decisions: agent proposes only and has no execute tool; code-computed customer trust score plus small amount caps decide auto-execution, everything else escalates. Auto-execution thresholds: full refund at most $25, cancellation at most $50, trust score at least 80, plus delivered or placed status, clear customer wording, no recent refund, and no instruction-override language. Full reasoning in ARCHITECTURE.md.
 - Concurrency mechanisms: order row lock (`SELECT ... FOR UPDATE`) inside the execution transaction; unique partial index allowing at most one successful refund per order; atomic approval update (`UPDATE ... WHERE status='pending_approval' AND policy_decision='escalate'`) so exactly one reviewer wins; customer row lock with auto-only re-checks (recent refund on another order within 30 days, auto-executed total today over $50) so concurrent auto actions on different orders for one customer cannot both execute. Consistent lock order: action, then order, then customer.
-- Tests: 84 automated tests pass (`npm test`), plus `npm run typecheck` and `npm run build`. Live Neon concurrency re-verified 2026-12-28: concurrent duplicate refund exactly one, double approve 409 for the loser.
+- Tests: 86 automated tests pass (`npm test`), plus `npm run typecheck` and `npm run build`. Live Neon concurrency re-verified 2026-12-28: concurrent duplicate refund exactly one, double approve 409 for the loser.
 - AI disclosure: Muse (Meta AI agent) was used for building, testing and documentation under Hamza direction, as the brief allows. Hamza directed the design decisions, including the trust-score boundary, owns the decisions, and is responsible for explaining and defending the system in the debrief.
 - Reviewer notes: reset first, run auto-cancel from a clean seed before the Sara refund preset or reset between them (trust drops below 80 and the 30-day block applies after a refund); demo reset is enabled live and anyone can clear evidence, and reset does not restore the shared OpenRouter free quota of 50 provider requests per day (each case uses several requests, about 6 to 21 seconds latency, quota exhaustion escalates honestly); no-auth demo including the self-approval chain, and the public API exposes seeded data.

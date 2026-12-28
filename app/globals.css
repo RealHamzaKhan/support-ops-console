@@ -52,3 +52,10 @@ details code{white-space:pre-wrap;overflow-wrap:anywhere}
   html{scroll-behavior:auto}
   *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
 }
+button:disabled{opacity:.78;color:#334155}
+.chip:disabled{background:#e2e8f0;color:#334155;border-color:#94a3b8}
+.toast{top:18px;bottom:auto}
+.dialog-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;padding:18px;z-index:50}
+.dialog{background:#fff;color:var(--ink);border-radius:14px;padding:22px;max-width:520px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.35);line-height:1.55}
+.dialog h2{margin-bottom:8px}
+@media(max-width:640px){.toast{top:10px;right:10px;left:10px;max-width:none}.dialog{padding:18px}}
