@@ -169,11 +169,13 @@ async function callLlmStep(
         // Consume the body but never persist or surface provider text.
         try { await res.text(); } catch { /* ignore */ }
         // 404: free model vanished or has no endpoint, rotate model.
-        // 429/5xx: capacity or outage, rotate model then provider.
+        // 410: model retired end-of-life (live NVIDIA finding), rotate.
+        // 408/429/5xx: capacity or outage, rotate model then provider.
         // 401/403/402: key-level failure, skip remaining models on this
         // provider and try the next provider only.
         const skipProvider = res.status === 401 || res.status === 403 || res.status === 402;
-        const retryable = skipProvider || res.status === 404 || res.status === 429 || res.status >= 500;
+        const retryable = skipProvider || res.status === 404 || res.status === 408 ||
+          res.status === 410 || res.status === 429 || res.status >= 500;
         throw new ProviderError(`http_${res.status}`, `HTTP ${res.status}`, retryable, skipProvider);
       }
       let data: any;

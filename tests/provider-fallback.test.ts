@@ -255,6 +255,29 @@ describe("model rotation", () => {
       "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
   });
 
+  it("410 retired fallback model rotates to next fallback model", async () => {
+    const attempts: string[] = [];
+    const fetchFn = modelStub({
+      [`${PRIMARY}|model-a`]: [{ __status: 429 }],
+      [`${PRIMARY}|model-b`]: [{ __status: 429 }],
+      [`${PRIMARY}|model-c`]: [{ __status: 429 }],
+      [`${FALLBACK}|fb-a`]: [{ __status: 410 }],
+      [`${FALLBACK}|fb-b`]: [
+        toolMsg("f1", "escalate", { reason: "unclear", summary: "Needs a human.", order_id: 1043 }),
+        finalMsg("Escalated.")],
+    }, attempts);
+    const detail: any = await createRequestAndRunAgent(db,
+      { customerId: 1, message: "Something is wrong with order 1043." },
+      { ...ROT_OPTS, fetchFn: fetchFn as any });
+    expect(detail.action.type).toBe("escalation");
+    expect(detail.runs[0].provider).toBe("fallback");
+    expect(detail.tool_calls[0].model).toBe("fb-b");
+    expect(attempts.slice(0, 5)).toEqual([
+      "primary:model-a", "primary:model-b", "primary:model-c", "fallback:fb-a", "fallback:fb-b"]);
+    const events = detail.audit_events.filter((e: any) => e.event_type === "llm_provider_fallback");
+    expect(events.some((e: any) => e.detail.reason === "http_410" && e.detail.to_model === "fb-b")).toBe(true);
+  });
+
   it("401 skips remaining models on same key, tries next provider only", async () => {
     const attempts: string[] = [];
     const fetchFn = modelStub({
